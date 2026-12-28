@@ -17,6 +17,7 @@ from .spikezip import *
 from .dsr import *
 from .inter_layer_connection import *
 from .lif_variants import *
+from .dormant import *
 from .mpbn import *
 from .noisy import *
 from .online_learning import *

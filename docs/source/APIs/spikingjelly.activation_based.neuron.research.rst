@@ -169,3 +169,12 @@ Neurons with Input or Output Noise
    :undoc-members:
    :show-inheritance:
    :exclude-members: extra_repr
+
+Dormant Neurons
+--------------------------------------------------
+
+.. automodule:: spikingjelly.activation_based.neuron.dormant
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: extra_repr

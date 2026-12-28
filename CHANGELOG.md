@@ -48,6 +48,7 @@ Changes since `2.0.0.dev0`. For older releases, see
 
 #### spikingjelly.activation_based.neuron
 
+- Added `DLIFNode`, the dormant LIF neuron of arXiv:2610.21748. Its per-neuron dormancy state scales the fire output, and `store_D_seq` records the dormancy trajectory.
 - Simple IF and LIF support native explicit states. Override `single_step_functional_forward` when customizing charge, fire or reset methods.
 - FlexSN now uses its registered static tensors by default in `single_step_functional_forward` and `multi_step_functional_forward`.
 
