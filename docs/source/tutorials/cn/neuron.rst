@@ -5,12 +5,14 @@
 
 English version: :doc:`../en/neuron`
 
-本节教程主要关注 :class:`spikingjelly.activation_based.neuron`，介绍脉冲神经元。
+你将用 :mod:`spikingjelly.activation_based.neuron` 创建 IF 神经元，
+观察它如何积累电压和输出脉冲，再定义自己的充电方程。
 
 脉冲神经元模型
 -------------------------------------------
-在 ``spikingjelly`` 中，我们约定，只要是输出脉冲，即0或1的神经元，都可以称之为“脉冲神经元”。使用脉冲神经元的网络，进而也可以称之为脉冲神经元网络(Spiking Neural Networks, SNNs)。\
-:class:`spikingjelly.activation_based.neuron` 中定义了各种常见的脉冲神经元模型，我们以 :class:`spikingjelly.activation_based.neuron.IFNode` 为例来介绍脉冲神经元。
+
+:class:`spikingjelly.activation_based.neuron.IFNode` 是积分发放（IF）神经元，
+累积输入并在电压达到阈值时输出 1，否则输出 0。
 
 首先导入相关的模块：
 
@@ -27,26 +29,27 @@ English version: :doc:`../en/neuron`
 
     if_layer = neuron.IFNode()
 
-IF神经元层有一些构造参数，在API文档中对这些参数有详细的解释，我们暂时只关注下面几个重要的参数：
+先设置控制阈值、重置和梯度的参数，完整参数见 API 文档：
 
-    - **v_threshold** -- 神经元的阈值电压
+    - ``v_threshold``： 神经元的阈值电压
 
-    - **v_reset** -- 神经元的重置电压。如果不为 ``None``，当神经元释放脉冲后，电压会被重置为 ``v_reset``；如果设置为 ``None``，则电压会被减去 ``v_threshold``
+    - ``v_reset``： 神经元的重置电压。如果不为 ``None``，当神经元释放脉冲后，电压会被重置为 ``v_reset``；如果设置为 ``None``，则电压会被减去 ``v_threshold``
 
-    - **surrogate_function** -- 反向传播时用来计算脉冲函数梯度的替代函数
+    - ``surrogate_function``：反向传播时用于计算脉冲函数梯度的替代函数。
+      省略此参数或传入 ``None`` 时，每个 ``IFNode`` 都会创建自己的 ``surrogate.Sigmoid()``。
+      若要让多个神经元层共享替代函数，请向各层显式传入同一个对象。
 
 
-你可能会好奇这一层神经元的数量是多少。对于 :class:`spikingjelly.activation_based.neuron.IFNode` 中的绝大多数神经元层，神经元的数量是在初始化或调用 ``reset()`` 函数重新初始化后，根据第一次接收的输入的 ``shape`` 自动决定的。\
+IFNode 的神经元数量由初始化或 ``reset()`` 后首次输入的 ``shape`` 决定。
 
-与RNN中的神经元非常类似，脉冲神经元也是有状态的，或者说是有记忆。脉冲神经元的状态变量，一般是它的膜电位 :math:`V[t]`。因此，:class:`spikingjelly.activation_based.neuron` 中的神经元，都有成员变量 ``v``。可以打印出刚才新建的IF神经元层的膜电位：
+IFNode 的状态是膜电位 ``v``。可以打印出刚才新建的 IF 神经元层的膜电位：
 
 .. code-block:: python
 
     print(if_layer.v)
-    # if_layer.v=0.0
+    # 0.0
 
-可以发现，现在的 ``if_layer.v`` 是 ``0.0``，因为我们还没有给与它任何输入。我们给与几个不同的输入，观察神经元的电压的 ``shape``，可以发现它与输入的\
-数量是一致的：
+首次输入前，``if_layer.v`` 是标量 ``0.0``。输入后，它变成与单步输入形状相同的张量：
 
 .. code-block:: python
 
@@ -62,16 +65,16 @@ IF神经元层有一些构造参数，在API文档中对这些参数有详细的
     # x.shape=torch.Size([4, 5, 6]), if_layer.v.shape=torch.Size([4, 5, 6])
     if_layer.reset()
 
-脉冲神经元是有状态的，在输入下一个样本前，一定要先调用 ``reset()`` 函数清除之前的状态。
+输入新的独立样本前需要调用 ``reset()``；连续序列见下文。
 
 :math:`V[t]` 和输入 :math:`X[t]` 的关系是什么样的？在脉冲神经元中，:math:`V[t]` 不仅取决于当前时刻的输入 :math:`X[t]`，还取决于它在上一个时刻末的膜电位 :math:`V[t-1]`。
 
-通常使用阈下（指的是膜电位不超过阈值电压 :math:`V_{threshold}` 时）神经动态方程 :math:`\frac{\mathrm{d}V(t)}{\mathrm{d}t} = f(V(t), X(t))` 描述连续时间的脉冲神经元的充电过程，例如对于IF神经元，充电方程为：
+用阈下（膜电位低于阈值电压 :math:`V_{threshold}`）神经动态方程 :math:`\frac{\mathrm{d}V(t)}{\mathrm{d}t} = f(V(t), X(t))` 描述连续时间的脉冲神经元的充电过程，例如对于IF神经元，充电方程为：
 
 .. math::
     \frac{\mathrm{d}V(t)}{\mathrm{d}t} = X(t)
 
-:class:`spikingjelly.activation_based.neuron` 中的神经元，使用离散的差分方程来近似连续的微分方程。在差分方程的视角下，IF神经元的充电方程为：
+:mod:`spikingjelly.activation_based.neuron` 中的神经元，使用离散的差分方程来近似连续的微分方程。在差分方程的视角下，IF神经元的充电方程为：
 
 .. math::
     V[t] - V[t-1] = X[t]
@@ -82,7 +85,7 @@ IF神经元层有一些构造参数，在API文档中对这些参数有详细的
     V[t] = f(V[t-1], X[t]) = V[t-1] + X[t]
 
 在用于动力学实验的 :class:`spikingjelly.activation_based.neuron.SimpleIFNode`
-中，充电方程直接写为：
+中，充电操作等价于以下代码。
 
 .. code-block:: python
 
@@ -92,39 +95,39 @@ IF神经元层有一些构造参数，在API文档中对这些参数有详细的
 不同的神经元具有不同的充电方程，但通常共享放电和重置方程。
 :class:`spikingjelly.activation_based.neuron.SimpleBaseNode` 通过
 ``neuronal_charge → neuronal_fire → neuronal_reset`` 路径直接表达这三个阶段；
-生产级神经元则在 functional 状态转移或专用 kernel 中实现等价计算。下面是
+``IFNode`` 等神经元在显式状态转移函数或专用内核中实现等价计算。下面是
 ``SimpleBaseNode.neuronal_fire`` 的核心计算：
 
 .. code-block:: python
 
     def neuronal_fire(self):
-        self.spike = self.surrogate_function(self.v - self.v_threshold)
+        return self.surrogate_function(self.v - self.v_threshold)
 
-``surrogate_function()`` 在前向传播时是阶跃函数，只要输入大于或等于0，就会返回1，否则会返回0。我们将这种元素仅为0或1的 ``tensor`` 视为脉冲。
+默认的 ``surrogate_function`` 在前向传播时是阶跃函数，只要输入大于或等于0，就会返回1，否则会返回0。我们将这种元素仅为0或1的 ``tensor`` 视为脉冲。
 
 释放脉冲消耗了神经元之前积累的电荷，因此膜电位会有一个瞬间的降低，即膜电位的重置。在SNN中，对膜电位重置的实现，有2种方式：
 
-#. Hard方式：释放脉冲后，膜电位直接被设置成重置电压：:math:`V[t] = V_{reset}`
+#. 硬重置：释放脉冲后，膜电位直接被设置成重置电压：:math:`V[t] = V_{reset}`
 
-#. Soft方式：释放脉冲后，膜电位减去阈值电压：:math:`V[t] = V[t] - V_{threshold}`
+#. 软重置：释放脉冲后，膜电位减去阈值电压：:math:`V[t] = V[t] - V_{threshold}`
 
-可以发现，对于使用Soft方式的神经元，并不需要重置电压 :math:`V_{reset}` 这个变量。在当前实现中， :class:`spikingjelly.activation_based.neuron` 中的大多数神经元构造函数中的 ``v_reset`` 默认值均为 ``0.0`` ，表示神经元默认使用Hard方式；若设置为 ``None``，则会使用Soft方式。``SimpleBaseNode.neuronal_reset`` 使用如下等价逻辑：
+软重置无需指定重置电压。``IFNode`` 的 ``v_reset`` 默认为 ``0.0``，使用硬重置；
+设为 ``None`` 时使用软重置。``SimpleBaseNode.neuronal_reset`` 使用如下等价逻辑：
 
 .. code-block:: python
 
-    # The following codes are for tutorials. The actual codes are different, but have the similar behavior.
-
-    def neuronal_reset(self):
+    def neuronal_reset(self, spike):
+        spike_d = spike.detach() if self.detach_reset else spike
         if self.v_reset is None:
-            self.v = self.v - self.spike * self.v_threshold
+            self.v = self.v - self.v_threshold * spike_d
         else:
-            self.v = (1. - self.spike) * self.v + self.spike * self.v_reset
+            self.v = spike_d * self.v_reset + (1.0 - spike_d) * self.v
 
 
 描述离散脉冲神经元的三个方程
 -------------------------------
 
-至此，我们可以用充电、放电、重置，这3个离散方程来描述任意的离散脉冲神经元。充电、放电方程为：
+用充电、放电和重置三个离散方程描述二值 IF 神经元。充电、放电方程为：
 
 .. math::
     H[t] & = f(V[t-1], X[t]) \\
@@ -139,12 +142,12 @@ IF神经元层有一些构造参数，在API文档中对这些参数有详细的
     0, & x < 0
     \end{cases}
 
-Hard方式重置方程为：
+硬重置方程为：
 
 .. math::
     V[t] = H[t] \cdot (1 - S[t]) + V_{reset} \cdot S[t]
 
-Soft方式重置方程为：
+软重置方程为：
 
 .. math::
     V[t] = H[t] - V_{threshold} \cdot S[t]
@@ -153,16 +156,15 @@ Soft方式重置方程为：
 
 神经元的动态如下图所示（图片来自 `Incorporating Learnable Membrane Time Constant to Enhance Learning of Spiking Neural Networks <https://arxiv.org/abs/2007.05785>`_）：
 
-.. image:: ../../_static/tutorials/neuron/neuron.*
+.. image:: ../../_static/tutorials/neuron/neuron.png
+    :alt: 相邻两个时间步的充电、放电和重置过程。重置后的膜电位传递到下一步。
     :width: 100%
 
 
 仿真
 -------------------------------------------
 
-接下来，我们将逐步给与神经元输入，并查看它的膜电位和输出脉冲。
-
-现在让我们给与IF神经元层持续的输入，并画出其放电后的膜电位和输出脉冲：
+给 IF 神经元层持续输入，画出每次放电后的膜电位和输出脉冲：
 
 .. code-block:: python
 
@@ -182,12 +184,12 @@ Soft方式重置方程为：
                                     figsize=figsize, dpi=dpi)
     plt.show()
 
-我们给与的输入 ``shape=[1]``，因此这个IF神经元层只有1个神经元。它的膜电位和输出脉冲随着时间变化情况如下：
+我们给予的输入 ``shape=[1]``，因此这个IF神经元层只有1个神经元。它的膜电位和输出脉冲随着时间变化情况如下：
 
 .. image:: ../../_static/tutorials/neuron/0.*
     :width: 100%
 
-下面我们将神经元层重置，并给与 ``shape=[32]`` 的输入，查看这32个神经元的膜电位和输出脉冲：
+下面我们将神经元层重置，并给予 ``shape=[32]`` 的输入，查看这32个神经元的膜电位和输出脉冲：
 
 .. code-block:: python
 
@@ -209,7 +211,7 @@ Soft方式重置方程为：
                                 ylabel='neuron index', int_x_ticks=True, x_max=T, figsize=figsize, dpi=dpi)
 
 
-    visualizing.plot_1d_spikes(spikes=s_list.numpy(), title='membrane sotentials', xlabel='simulating step',
+    visualizing.plot_1d_spikes(spikes=s_list.numpy(), title='output spikes', xlabel='simulating step',
                             ylabel='neuron index', figsize=figsize, dpi=dpi)
 
     plt.show()
@@ -223,79 +225,76 @@ Soft方式重置方程为：
 .. image:: ../../_static/tutorials/neuron/2.*
     :width: 100%
 
-步进模式和后端
--------------------------------------------
-在 :doc:`./basic_concept` 中我们已经介绍过单步和多步模式，在本教程前面的内容中，我们使用的都是\
-单步模式。切换成多步模式非常简单，只需要设置 ``step_mode`` 即可：
+训练 IF、LIF 和 PLIF
+----------------------------
+
+``step_mode`` 控制单步或多步执行；输入决定运行设备。将模块和输入移到同一设备
+即可。参数化漏积分发放（PLIF）神经元对应 ``ParametricLIFNode``，含可学习参数。下面用随机输入运行前后向，
+并检查 PLIF 的参数更新：
 
 .. code-block:: python
 
     import torch
-    from spikingjelly.activation_based import neuron, functional
-    if_layer = neuron.IFNode(step_mode='s')
-    T = 8
-    N = 2
-    x_seq = torch.rand([T, N])
-    y_seq = functional.multi_step_forward(x_seq, if_layer)
-    if_layer.reset()
+    from spikingjelly.activation_based import functional, neuron, surrogate
 
-    if_layer.step_mode = 'm'
-    y_seq = if_layer(x_seq)
-    if_layer.reset()
+    torch.manual_seed(1)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    for node_type in (neuron.IFNode, neuron.LIFNode, neuron.ParametricLIFNode):
+        node = node_type(
+            step_mode="m", surrogate_function=surrogate.ATan()
+        ).to(device)
+        x = torch.rand(4, 2, 8, device=device, requires_grad=True)  # [T, N, C]
+        parameters = list(node.parameters())
+        optimizer = torch.optim.SGD(parameters, lr=0.01) if parameters else None
+        before = [p.detach().clone() for p in parameters]
+        spikes = node(x)
+        loss = spikes.sum() + node.v.sum()
+        loss.backward()
+        assert spikes.shape == x.shape and torch.isfinite(x.grad).all()
+        if optimizer is not None:
+            assert all(p.grad is not None for p in parameters)
+            optimizer.step()
+            assert any(not torch.equal(old, p) for old, p in zip(before, parameters))
+        functional.reset_net(node)  # Reset after backward/update.
 
-此外，部分神经元在单步和多步模式下都支持 ``cupy`` 后端； ``IFNode`` , ``LIFNode`` 和 ``ParametricLIFNode`` 等神经元在多步模式下还支持 ``triton`` 后端。设置 ``backend`` 之后，前反向传播会使用对应后端进行加速。
+模块调用会推进 ``node.v`` 等状态。独立样本或批次在反向和参数更新后调用
+``functional.reset_net``；连续序列可以保留状态。截断时间反向传播（BPTT）时，用
+``functional.detach_net`` 切断上一段的梯度，不将电位重置为初值。
+输入、初态和返回电位的 dtype 见 :ref:`多步 IF、LIF 和 PLIF 的精度与内核分发 <neuron-precision-dispatch-cn>`。
+执行诊断见 :doc:`./triton_backend`。
+
+显式初态、最终状态和轨迹
+----------------------------
+
+调用 ``functional.if_multi_step``、``lif_multi_step`` 或 ``plif_multi_step`` 时，
+由调用者提供初态、保存最终状态，并决定在序列段之间是否分离梯度；这些函数不管理
+模块状态。``store_v_seq=True`` 返回监控轨迹。默认 ``False`` 时，第三个返回值
+为 ``None``，第二个始终是最终状态。
 
 .. code-block:: python
 
     import torch
-    from spikingjelly.activation_based import neuron
+    from spikingjelly.activation_based import functional, surrogate
 
-    if_layer = neuron.IFNode()
-    print(f'if_layer.backend={if_layer.backend}')
-    # if_layer.backend=torch
-
-    print(f'step_mode={if_layer.step_mode}, supported_backends={if_layer.supported_backends}')
-    # step_mode=s, supported_backends=('torch', 'cupy')
-
-    if_layer.step_mode = 'm'
-    print(f'step_mode={if_layer.step_mode}, supported_backends={if_layer.supported_backends}')
-    # step_mode=m, supported_backends=('torch', 'cupy', 'triton')
-
-    device = 'cuda:0'
-    if_layer.to(device)
-    if_layer.backend = 'cupy'  # switch to the cupy backend
-    print(f'if_layer.backend={if_layer.backend}')
-    # if_layer.backend=cupy
-
-    x_seq = torch.rand([8, 4], device=device)
-    y_seq = if_layer(x_seq)
-    if_layer.reset()
-
-    if_layer.backend = 'triton'  # switch to the triton backend
-    print(f'if_layer.backend={if_layer.backend}')
-    # if_layer.backend=triton
-
-    y_seq = if_layer(x_seq)
-    if_layer.reset()
-
-若要一次性配置整个网络，可使用 :func:`set_step_mode <spikingjelly.activation_based.functional.net_config.set_step_mode>` 和 :func:`set_backend <spikingjelly.activation_based.functional.net_config.set_backend>`。\
-由于 ``supported_backends`` 取决于 ``step_mode``，请 **先** 调用 ``set_step_mode`` 再调用 ``set_backend``；否则仅在另一种步进模式下可用的后端\
-（例如 ``ParametricLIFNode`` 的 ``cupy``，或 ``IFNode``、``LIFNode`` 与 ``ParametricLIFNode`` 的 ``triton``）会被拒绝并记录告警，原有后端保持不变：
-
-.. code-block:: python
-
-    import torch.nn as nn
-    from spikingjelly.activation_based import neuron, functional, layer
-
-    net = nn.Sequential(layer.Linear(8, 4), neuron.ParametricLIFNode())
-    functional.set_step_mode(net, 'm')  # 先调用：supported_backends 取决于 step_mode
-    functional.set_backend(net, 'cupy', instance=neuron.ParametricLIFNode)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    x = torch.rand(4, 2, 8, device=device, requires_grad=True)
+    v0 = torch.zeros(2, 8, device=device, requires_grad=True)
+    spikes, v_final, v_seq = functional.lif_multi_step(
+        x, v0, tau=2.0, surrogate_function=surrogate.ATan(), store_v_seq=True
+    )
+    assert v_final.shape == v0.shape and v_seq.shape == x.shape
+    assert torch.equal(v_final, v_seq[-1])
+    (spikes.sum() + v_final.sum()).backward()
+    assert v0.grad is not None and torch.isfinite(v0.grad).all()
+    assert torch.equal(v0.detach(), torch.zeros_like(v0))
+    # Pass v_final to the next segment; detach it to truncate BPTT.
 
 自定义神经元
 -------------------------------------------
-SpikingJelly 为修改神经元动力学和高性能执行提供了两类接口。``SimpleBaseNode`` 中的
-``Simple`` 描述的是接口定位，而不是一种神经元数学模型。该接口使用纯 PyTorch 直接
-展示充电、放电和重置职责，便于理解神经元在 SNN 中承担的工作和自定义动力学。
+
+自定义神经元有两类接口。``SimpleBaseNode`` 的 ``Simple`` 指接口简易，具体方程
+由子类定义。它用纯 PyTorch 按顺序执行充电、放电和重置，适合学习神经元行为或
+尝试新的动力学。
 
 .. list-table:: 神经元扩展接口
     :header-rows: 1
@@ -303,35 +302,29 @@ SpikingJelly 为修改神经元动力学和高性能执行提供了两类接口�
 
     * - 基类
       - 前向模型
-      - ``to_functional_forward``
+      - 原生 ``functional_forward``
       - 适用场景
     * - :class:`SimpleBaseNode <spikingjelly.activation_based.neuron.SimpleBaseNode>`
       - ``neuronal_charge`` → ``neuronal_fire`` → ``neuronal_reset``
-      - 通用状态替换路径
+      - 实现对应的显式转移
       - 教学、动力学实验和快速原型
     * - :class:`BaseNode <spikingjelly.activation_based.neuron.BaseNode>`
-      - 原生 functional 状态转移，可使用专用多步 kernel
-      - 直接调用 functional forward
-      - 生产级神经元和后端实现
+      - 原生 functional 状态转移
+      - 显式传递局部状态
+      - 生产级神经元实现
 
-若只需要修改神经元方程，应继承 ``SimpleBaseNode``。其单步前向固定按照充电、放电、
-重置的顺序执行，多步前向则逐时间步调用完整的单步前向。因而通常只需要实现
-``neuronal_charge``。``SimpleIFNode`` 和 ``SimpleLIFNode`` 也是基于这一接口实现的。
+``SimpleBaseNode`` 的普通多步前向在每一步调用表中的三个方法。
+``SimpleIFNode`` 和 ``SimpleLIFNode`` 同时提供方程一致的显式转移。
+重写这三个方法中的任意一个或 ``single_step_forward`` 时，请同步实现 ``single_step_functional_forward``。
+若要重放带前向钩子的普通调用，在模块外使用
+:func:`to_functional_forward <spikingjelly.activation_based.base.to_functional_forward>`。
 
-``SimpleBaseNode`` 没有原生 functional 状态转移。直接调用 ``functional_forward`` 会报错。
-对其实例调用
-:func:`to_functional_forward <spikingjelly.activation_based.base.to_functional_forward>`
-时，会通过通用 fallback 临时换入显式注册 memory、执行原有前向并恢复这些 memory。这能保持方程扩展
-接口，但效率低于
-``LIFNode`` 等原生 functional 神经元，因此不适合作为依赖频繁 functional 转换的高性能实现。
-
-生产级 ``MemoryModule`` 在 functional forward 前会调用
-``materialize_states(inputs, states, step_mode)``。
-默认实现原样返回状态；只有当标量或空状态需要依据当前输入转换成张量时才需要重写。
-``inputs`` 是当前前向传播的完整输入；实现可依据 ``step_mode`` 在多步模式下选取第一个
-时间步作为形状和设备参照，不能假定所有输入都具有时间维。该方法返回新的状态元组，不应
-修改模块 memory。旧的 ``BaseNode.v_float_to_tensor`` 已删除。
-
+``MemoryModule.functional_forward`` 默认先调用
+``materialize_states(inputs, states, step_mode)``，再执行状态转移。
+该方法默认原样返回 ``states``。可以重写它来初始化或校验本层状态。
+例如，神经元可以用输入序列的第一步确定初始膜电位的形状和设备。
+如果还有静态输入，请只对时间序列取第一步，静态输入直接使用原值。
+不要修改传入的张量或模块已登记的状态。
 
 假设我们构造一种平方积分发放神经元，其充电方程为：
 
@@ -345,20 +338,18 @@ SpikingJelly 为修改神经元动力学和高性能执行提供了两类接口�
     import torch
     from spikingjelly.activation_based import neuron
 
-    class SquareIFNode(neuron.SimpleBaseNode):
+    class SquareIFNode(neuron.SimpleIFNode):
         def neuronal_charge(self, x: torch.Tensor):
-            self.v = self.v + x.square()
+            super().neuronal_charge(x.square())
+
+        def single_step_functional_forward(self, inputs, states, **kwargs):
+            return super().single_step_functional_forward(
+                (inputs[0].square(),), states, **kwargs
+            )
 
 使用平方积分发放神经元进行单步或多步传播：
 
 .. code-block:: python
-
-    import torch
-    from spikingjelly.activation_based import neuron
-
-    class SquareIFNode(neuron.SimpleBaseNode):
-        def neuronal_charge(self, x: torch.Tensor):
-            self.v = self.v + x.square()
 
     sif_layer = SquareIFNode()
 
@@ -395,15 +386,13 @@ SpikingJelly 为修改神经元动力学和高性能执行提供了两类接口�
             [0.],
             [0.]])
 
-若要实现与 ``LIFNode`` 一样可直接转换并可接入 CuPy 或 Triton kernel 的生产级
-神经元，应继承 ``BaseNode`` 并实现 ``single_step_functional_forward``。该方法的接口为
-``(self, inputs, states, **kwargs) -> (outputs, updated_states)``，且不得修改模块中注册的
-memory 或传入的 ``states``。只有存在独立序列实现或专用 kernel 时，才需要重写
-``multi_step_functional_forward``。
+生产级 ``BaseNode`` 的单步和多步独立。覆写
+``single_step_functional_forward`` 仅影响单步；具体型号的子类继承父类的序列计算。
+需要改变多步动力学时，使用同一序列函数实现 ``multi_step_forward`` 和
+``multi_step_functional_forward``。常规电压轨迹可通过基类的
+``_multi_step(inputs, states, store_v_seq, **kwargs)`` 一次实现两个入口：
+返回输出元组、全部末态元组和可选电压轨迹。不得修改输入状态或模块 memory。
+``store_v_seq`` 只控制轨迹记录。直接继承基类且未实现序列计算时，多步调用报错。
+若希望修改单步后自动改变多步，请继承 Simple 系列；定制可编译核心可使用 FlexSN。
 
-.. warning::
-
-    ``BaseNode`` 的常规前向已改为 functional-backed，并已移除 ``neuronal_charge``、
-    ``neuronal_fire`` 和 ``neuronal_reset``。旧代码若通过这些方法修改 Python 神经元方程，
-    请将基类改为 ``SimpleBaseNode``；原有方程无需重写。生产级神经元或自定义后端应迁移为
-    上述 functional 接口。
+旧子类的迁移方法见 :doc:`./migrate_from_legacy`。

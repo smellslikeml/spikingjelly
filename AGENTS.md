@@ -6,6 +6,7 @@
 - Follow `CONTRIBUTING.md` and `pyproject.toml` for installation steps and optional dependencies. Manage Python and dependencies with `uv`, and reuse an existing environment when possible.
 - Before remote testing or reusing a worktree environment, read the machine-specific conventions in a local `ENV.md` if it exists. Otherwise, verify the actual environment instead of guessing its configuration.
 - If `.codegraph/` exists, use CodeGraph first to locate code. Read files that are not indexed directly; do not create an index yourself.
+- Design specs are in [docs/specs/](docs/specs/), starting from `architecture.md`. Read the relevant spec before changing a module boundary, contract, or invariant, update it in the same change, and add new specs to this directory.
 
 ## Implementation and Verification
 
@@ -13,7 +14,7 @@
 - Import order: standard library, third-party packages, then local modules; prefer relative imports for local modules. Use an 88-character line width and double quotes. Use `PascalCase` for classes, `snake_case` for functions and variables, uppercase names for constants, and an `_` prefix for private members. Do not put notebooks under `src`.
 - Fully annotate parameters and return values of public functions. Use common types from `typing`; use `Optional[...]` for nullable parameters.
 - Load optional dependencies (CuPy, Triton, Lava, etc.) with `try-except`; log load failures at `logging.info` level and raise a clear `ImportError` when the dependency is needed. Catch `BaseException` broadly only to preserve an existing pattern.
-- Internal `StepModule` implementations are atomic step-mode leaves by default; their children normally should not implement `StepModule`. Use plain `nn.Module` for networks, blocks, and attention modules. Modules that own independent temporal state and scheduling, and explicit scheduling containers, may be exceptions when the reason is documented. This does not restrict external user modules.
+- `StepModule` and `MemoryModule` may nest. Use `functional.set_step_mode` for networks. Containers that schedule their children declare `_set_step_mode_visits_children = False` on the class. Keep the ordered memory layout fixed after assembly. Implement native transitions with explicit subtree states, including for composites. Use `base.to_functional_forward` only for external replay. Never call it inside a native transition.
 - Run the nearest relevant tests with `pytest`; do not execute test files directly. Verify correctness when changing numerical results, state, or output. For hot-path changes, compare before and after in the same environment with the same workload. Report what was and was not verified; do not treat a smoke test as proof of equivalence.
 - Follow `CONTRIBUTING.md` for formatting and production-log checks. Check only the scope affected by the change.
 
@@ -82,7 +83,7 @@ def api_name(x: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
 ## Change Log
 
 - Starting with V2, record user-visible changes to features, APIs, dependencies or installation, semantics, migration, or compatibility in `CHANGELOG.md`. Purely internal refactoring usually needs no entry, except when it changes the public module structure, documentation entry points, or recommended usage.
-- Write user-facing English descriptions. Do not list changes commit by commit or describe temporary implementation steps. Give each bullet one specific change; give major features their own entries and avoid vague entries such as “other improvements.” Group `Features` by functional area and name the Python module for each new feature block. State the scope of experimental capabilities without presenting them as stable support.
+- Write user-facing English, grouped by module; label experimental scope. Keep each bullet to one short sentence (aim for 30 words): what changed and its effect. Add a second sentence only for required migration. Merge duplicates; put implementation history and validation details in linked PRs or docs.
 - Edit only `CHANGELOG.md` by hand, not the generated `docs/source/changelog.rst`. After editing, run:
 
 ```bash

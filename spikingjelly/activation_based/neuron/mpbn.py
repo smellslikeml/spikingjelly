@@ -15,19 +15,18 @@ class MPBNBaseNode(BaseNode):
         self,
         v_threshold: float = 1.0,
         v_reset: Optional[float] = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
         mpbn: bool = True,
-        out_features=None,
-        out_channels=None,
+        out_features: Optional[int] = None,
+        out_channels: Optional[int] = None,
         learnable_vth: bool = False,
         bn_momentum: float = 0.1,
         bn_decay_momentum: float = 0.94,
         bn_min_momentum: float = 0.005,
-    ):
+    ) -> None:
         r"""
         **API Language** - :ref:`中文 <MPBNBaseNode.__init__-cn>` | :ref:`English <MPBNBaseNode.__init__-en>`
 
@@ -49,14 +48,18 @@ class MPBNBaseNode(BaseNode):
             (\tilde{V}_{th})_{i} &= \frac{(V_{th}-\beta_{i})\sqrt{\sigma_{i}^{2}}}{\gamma_{i}}+\mu_{i}, & \text{（测试时适应）}
             \end{align*}
 
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
+
         :param mpbn: 是否启用 MPBN
         :type mpbn: bool
 
         :param out_features: 特征维度，用于线性层后
-        :type out_features: int
+        :type out_features: Optional[int]
 
         :param out_channels: 特征通道数，用于 2D 卷积层后
-        :type out_channels: int
+        :type out_channels: Optional[int]
 
         :param learnable_vth: 阈值是否可训练
         :type learnable_vth: bool
@@ -91,14 +94,18 @@ class MPBNBaseNode(BaseNode):
             (\tilde{V}_{th})_{i} &= \frac{(V_{th}-\beta_{i})\sqrt{\sigma_{i}^{2}}}{\gamma_{i}}+\mu_{i}, & \text{(test-time adaptation)}
             \end{align*}
 
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
+
         :param mpbn: whether to enable MPBN
         :type mpbn: bool
 
         :param out_features: feature dimension, when used after `Linear`
-        :type out_features: int
+        :type out_features: Optional[int]
 
         :param out_channels: number of channels, when used after `Conv2d`
-        :type out_channels: int
+        :type out_channels: Optional[int]
 
         :param learnable_vth: whether to train a (positive) threshold
         :type learnable_vth: bool
@@ -119,9 +126,8 @@ class MPBNBaseNode(BaseNode):
             v_reset,
             surrogate_function,
             detach_reset,
-            step_mode,
-            backend,
-            store_v_seq,
+            step_mode=step_mode,
+            store_v_seq=store_v_seq,
         )
         if (out_features is None) == (out_channels is None):
             raise ValueError("Specify exactly one of out_features or out_channels.")
@@ -156,6 +162,48 @@ class MPBNBaseNode(BaseNode):
     def re_parameterize_v_threshold(
         self, normalize_residual: bool = False, running_stats: bool = False
     ):
+        r"""
+        **API Language** - :ref:`中文 <MPBNBaseNode.re_parameterize_v_threshold-cn>` | :ref:`English <MPBNBaseNode.re_parameterize_v_threshold-en>`
+
+        ----
+
+        .. _MPBNBaseNode.re_parameterize_v_threshold-cn:
+
+        * **中文**
+
+        将膜电位批量归一化折叠进发放阈值，使神经元在推理时不再执行批量归一化。
+        折叠后膜电位位于归一化之前的原始电位域，发放阈值为
+        :math:`(V_{th}-\beta)\sqrt{\sigma^{2}+\epsilon}/\gamma+\mu`；
+        ``learnable_vth=True`` 时其中的 :math:`V_{th}` 为 ``exp(a)``。
+        调用后 ``vbn`` 被替换为 :class:`torch.nn.Identity`；若 ``learnable_vth=True``，
+        本神经元不再持有 ``a``，``v_threshold`` 变为逐通道张量。
+
+        :param normalize_residual: 是否把发放后的残差电位映射回归一化域
+        :type normalize_residual: bool
+        :param running_stats: 折叠后训练时是否用动量更新 ``mu`` 与 ``sigma2``；为 ``False`` 时使用当前批统计量
+        :type running_stats: bool
+
+        ----
+
+        .. _MPBNBaseNode.re_parameterize_v_threshold-en:
+
+        * **English**
+
+        Fold the membrane potential batch normalization into the firing threshold so
+        that the neuron no longer runs batch normalization at inference. After
+        folding, the membrane potential lives in the original pre-normalization
+        domain and the firing threshold is
+        :math:`(V_{th}-\beta)\sqrt{\sigma^{2}+\epsilon}/\gamma+\mu`, where
+        :math:`V_{th}` is ``exp(a)`` when ``learnable_vth=True``. After the call
+        ``vbn`` is replaced by :class:`torch.nn.Identity`; when ``learnable_vth=True``
+        the neuron no longer holds ``a`` and ``v_threshold`` becomes a per-channel
+        tensor.
+
+        :param normalize_residual: whether to map the post-spike residual back to the normalized domain
+        :type normalize_residual: bool
+        :param running_stats: whether to update ``mu`` and ``sigma2`` with momentum when training after folding; ``False`` uses the current batch statistics
+        :type running_stats: bool
+        """
         # "re-parameterize" threshold to enable TTA capability
         if isinstance(self.vbn, nn.Identity):
             return
@@ -181,19 +229,18 @@ class MPBNLIFNode(MPBNBaseNode):
         decay_input: bool = False,
         v_threshold: float = 1.0,
         v_reset: Optional[float] = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
         mpbn: bool = True,
-        out_features=None,
-        out_channels=None,
+        out_features: Optional[int] = None,
+        out_channels: Optional[int] = None,
         learnable_vth: bool = False,
         bn_momentum: float = 0.1,
         bn_decay_momentum: float = 0.94,
         bn_min_momentum: float = 0.005,
-    ):
+    ) -> None:
         r"""
         **API Language** - :ref:`中文 <MPBNLIFNode.__init__-cn>` | :ref:`English <MPBNLIFNode.__init__-en>`
 
@@ -256,24 +303,19 @@ class MPBNLIFNode(MPBNBaseNode):
             v_reset,
             surrogate_function,
             detach_reset,
-            step_mode,
-            backend,
-            store_v_seq,
-            mpbn,
-            out_features,
-            out_channels,
-            learnable_vth,
-            bn_momentum,
-            bn_decay_momentum,
-            bn_min_momentum,
+            step_mode=step_mode,
+            store_v_seq=store_v_seq,
+            mpbn=mpbn,
+            out_features=out_features,
+            out_channels=out_channels,
+            learnable_vth=learnable_vth,
+            bn_momentum=bn_momentum,
+            bn_decay_momentum=bn_decay_momentum,
+            bn_min_momentum=bn_min_momentum,
         )
 
         self.tau = tau
         self.decay_input = decay_input
-
-    @property
-    def supported_backends(self):
-        return "torch"
 
     def _normalization_state(self):
         return {
@@ -312,15 +354,22 @@ class MPBNLIFNode(MPBNBaseNode):
                 self.bn_momentum = stats["bn_momentum"]
         return output
 
-    def multi_step_functional_forward(
-        self,
-        inputs: tuple[torch.Tensor, ...],
-        states: tuple[object, ...],
-        **kwargs: object,
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        if "_mpbn_stats" not in kwargs:
-            kwargs["_mpbn_stats"] = self._normalization_state()
-        return super().multi_step_functional_forward(inputs, states, **kwargs)
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
+        stats = kwargs.get("_mpbn_stats")
+        if stats is None:
+            stats = self._normalization_state()
+        v = states[0]
+        outputs, voltages = [], []
+        for x in inputs[0]:
+            spike, v = self._mpbn_step(x, v, stats)
+            outputs.append(spike)
+            if store_v_seq:
+                voltages.append(v)
+        return (
+            (torch.stack(outputs),),
+            (v, *states[1:]),
+            torch.stack(voltages) if store_v_seq else None,
+        )
 
     def single_step_functional_forward(
         self,
@@ -328,11 +377,13 @@ class MPBNLIFNode(MPBNBaseNode):
         states: tuple[object, ...],
         **kwargs: object,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        x = inputs[0]
-        v = states[0]
         stats = kwargs.get("_mpbn_stats")
         if stats is None:
             stats = self._normalization_state()
+        spike, v = self._mpbn_step(inputs[0], states[0], stats)
+        return (spike,), (v, *states[1:])
+
+    def _mpbn_step(self, x, v, stats):
         v = functional.lif_charge(x, v, self.tau, self.decay_input, self.v_reset)
 
         if not isinstance(self.vbn, nn.Identity):
@@ -400,7 +451,13 @@ class MPBNLIFNode(MPBNBaseNode):
         spike = self.surrogate_function(diff)
 
         if self.normalize_residual:
-            mask = diff <= 0
+            # Soft reset subtracts the normalized-space threshold, so spiking
+            # positions also need their potential mapped back to that space.
+            mask = (
+                diff <= 0
+                if self.v_reset is not None
+                else torch.ones_like(diff, dtype=torch.bool)
+            )
             gamma = self.gamma.view(feature_shape).expand_as(mask)
             mu = mu.view(feature_shape).expand_as(mask)
             beta = self.beta.view(feature_shape).expand_as(mask)
@@ -410,7 +467,16 @@ class MPBNLIFNode(MPBNBaseNode):
             ] + beta[mask]
             v = v.masked_scatter(mask, normalized_residual)
 
+        reset_threshold = self.v_threshold
+        if self.learnable_vth or (
+            self.fold_bn
+            and not self.normalize_residual
+            and isinstance(self.v_threshold, torch.Tensor)
+        ):
+            reset_threshold = threshold
+        if isinstance(reset_threshold, torch.Tensor):
+            reset_threshold = reset_threshold.view(feature_shape)
         v = functional.voltage_reset(
-            v, spike, self.v_threshold, self.v_reset, self.detach_reset
+            v, spike, reset_threshold, self.v_reset, self.detach_reset
         )
-        return (spike,), (v, *states[1:])
+        return spike, v

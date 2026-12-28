@@ -10,6 +10,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from ..layer.dropout import Dropout, Dropout2d
+from ..layer.stateless_wrapper import Flatten
 from ..neuron.base_node import BaseNode
 from ..neuron.integrate_and_fire import IFNode
 from ..neuron.lif import LIFNode
@@ -50,6 +52,25 @@ _SUPPORTED_LEMAIRE_MEMORY_MODULES = (
     nn.Conv3d,
 )
 _SUPPORTED_LEMAIRE_NEURONS = (IFNode, LIFNode)
+# Leaves without arithmetic: they add no Lemaire energy and need no warning.
+# Exact types only, so a user subclass that adds arithmetic still fails validation.
+_ZERO_COST_LEMAIRE_MODULES = (
+    nn.Flatten,
+    nn.Unflatten,
+    nn.Identity,
+    Flatten,
+)
+# Identity maps at inference, the only mode Lemaire formulas cover.
+_EVAL_IDENTITY_LEMAIRE_MODULES = (
+    nn.Dropout,
+    nn.Dropout1d,
+    nn.Dropout2d,
+    nn.Dropout3d,
+    nn.AlphaDropout,
+    nn.FeatureAlphaDropout,
+    Dropout,
+    Dropout2d,
+)
 _UNSUPPORTED_LEMAIRE_MEMORY_MODULES = (
     nn.ConvTranspose1d,
     nn.ConvTranspose2d,
@@ -168,7 +189,9 @@ class LemaireEnergyConfig:
 
     控制 inference-only、Lemaire 对齐能耗分析器的行为。
 
-    :param strict: 遇到论文范围外的 module 或 backend 时是否抛出异常
+    :param strict: 遇到论文范围外的 module 时是否抛出异常。不做运算的内置模块
+        （``Flatten``、``Unflatten``、``Identity`` 以及推理模式下的 Dropout）
+        不计能耗，也不会触发异常或警告；这些类型的自定义子类不在豁免范围内
     :type strict: bool
     :param cost_config: 算术和 SRAM 访问成本
     :type cost_config: LemaireEnergyCostConfig
@@ -187,7 +210,10 @@ class LemaireEnergyConfig:
 
     Controls the inference-only, Lemaire-aligned energy profiler.
 
-    :param strict: Whether modules or backends outside the paper scope raise
+    :param strict: Whether modules outside the paper scope raise. Built-in modules
+        without arithmetic (``Flatten``, ``Unflatten``, ``Identity`` and dropout in
+        eval mode) add no energy and never raise or warn; user subclasses of these
+        types are not exempt
     :type strict: bool
     :param cost_config: Arithmetic and SRAM-access costs
     :type cost_config: LemaireEnergyCostConfig
@@ -534,6 +560,11 @@ class _LemaireCounter(ModuleCounter):
         for module in model.modules():
             if module in neuron_internals:
                 continue
+            module_type = type(module)
+            if module_type in _ZERO_COST_LEMAIRE_MODULES or (
+                module_type in _EVAL_IDENTITY_LEMAIRE_MODULES and not module.training
+            ):
+                continue
             if isinstance(module, _UNSUPPORTED_LEMAIRE_MEMORY_MODULES):
                 self._warn_or_raise_unsupported(module)
             elif isinstance(module, BaseNode):
@@ -613,7 +644,7 @@ class LemaireEnergyProfiler:
         :param model: 待分析模型
         :type model: torch.nn.Module
         :raises RuntimeError: 分析器处于活跃 context 时抛出
-        :raises ValueError: 严格模式遇到不支持的神经元 backend 时抛出
+        :raises ValueError: 严格模式遇到不支持的神经元类型时抛出
 
         ----
 
@@ -626,29 +657,13 @@ class LemaireEnergyProfiler:
         :param model: Model to profile
         :type model: torch.nn.Module
         :raises RuntimeError: Raised while the profiler context is active
-        :raises ValueError: Raised for an unsupported neuron backend in strict mode
+        :raises ValueError: Raised for an unsupported neuron type in strict mode
         """
         if self._module_mode is not None and self._module_mode._active:
             raise RuntimeError(
                 "LemaireEnergyProfiler.bind_model() cannot run while profiling."
             )
         self._warnings.clear()
-        warned = False
-        for module in model.modules():
-            if not isinstance(module, BaseNode):
-                continue
-            if module.backend == "torch":
-                continue
-            message = (
-                "LemaireEnergyProfiler only supports torch backend for BaseNode modules, "
-                f"got {module.backend!r} from {module.__class__.__name__}."
-            )
-            if self.config.strict:
-                raise ValueError(message)
-            if not warned:
-                warnings.warn(message, RuntimeWarning, stacklevel=2)
-                self._warnings.append(message)
-                warned = True
         self.lemaire_counter.bind_model(model)
         self._module_mode = ModuleCounterMode(
             [self.lemaire_counter],

@@ -19,12 +19,11 @@ class AdaptBaseNode(BaseNode):
         tau_w: float = 2.0,
         a: float = 0.0,
         b: float = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
-    ):
+    ) -> None:
         """
         **API Language** - :ref:`中文 <AdaptBaseNode.__init__-cn>` | :ref:`English <AdaptBaseNode.__init__-en>`
 
@@ -50,14 +49,13 @@ class AdaptBaseNode(BaseNode):
         :type a: float
         :param b: 脉冲触发跳跃幅度，控制脉冲后适应电流的增加量
         :type b: float
-        :param surrogate_function: 替代梯度函数
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
         :param detach_reset: 是否将重置过程的计算图分离
         :type detach_reset: bool
         :param step_mode: 步进模式，可为 ``'s'`` (单步) 或 ``'m'`` (多步)
         :type step_mode: str
-        :param backend: 后端
-        :type backend: str
         :param store_v_seq: 是否将每个时间步的膜电位保存到 ``self.v_seq``。当 ``step_mode = 's'`` 时，
             每个时间步结束后的膜电位会被追加到 ``self.v_seq``，直到调用 ``reset()``；每一步都会复制整个序列，
             因此该选项主要用于监控和调试
@@ -85,14 +83,13 @@ class AdaptBaseNode(BaseNode):
         :type a: float
         :param b: Spike-triggered jump amplitude, controls adaptation current increase after each spike
         :type b: float
-        :param surrogate_function: Surrogate gradient function
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
         :param detach_reset: Whether to detach the reset computation graph
         :type detach_reset: bool
         :param step_mode: Step mode, can be ``'s'`` (single-step) or ``'m'`` (multi-step)
         :type step_mode: str
-        :param backend: Backend for computation
-        :type backend: str
         :param store_v_seq: Whether to store the membrane potential at each time-step in ``self.v_seq``.
             When ``step_mode = 's'``, the membrane potential after each time-step is appended to
             ``self.v_seq`` until ``reset()`` is called; every step copies the whole sequence,
@@ -112,9 +109,8 @@ class AdaptBaseNode(BaseNode):
             v_reset,
             surrogate_function,
             detach_reset,
-            step_mode,
-            backend,
-            store_v_seq,
+            step_mode=step_mode,
+            store_v_seq=store_v_seq,
         )
 
         self.register_memory("w", w_rest)
@@ -174,7 +170,11 @@ class AdaptBaseNode(BaseNode):
             w = torch.full_like(x, w, requires_grad=False)
         elif isinstance(w, torch.Tensor):
             if w.shape != x.shape:
-                w = torch.full_like(x, self.w_rest, requires_grad=False)
+                raise ValueError(
+                    f"{type(self).__name__} adaptation state shape {tuple(w.shape)} "
+                    f"does not match input {tuple(x.shape)}; call reset_net(node) "
+                    "or supply matching explicit states."
+                )
             elif w.dtype != x.dtype or w.device != x.device:
                 w = w.to(dtype=x.dtype, device=x.device)
         return (*states[:-1], w)
@@ -193,12 +193,11 @@ class IzhikevichNode(AdaptBaseNode):
         tau_w: float = 2.0,
         a: float = 0.0,
         b: float = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
-    ):
+    ) -> None:
         """
         **API Language** - :ref:`中文 <IzhikevichNode.__init__-cn>` | :ref:`English <IzhikevichNode.__init__-en>`
 
@@ -231,14 +230,13 @@ class IzhikevichNode(AdaptBaseNode):
         :type a: float
         :param b: 脉冲触发跳跃幅度
         :type b: float
-        :param surrogate_function: 替代梯度函数
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
         :param detach_reset: 是否分离重置计算图
         :type detach_reset: bool
         :param step_mode: 步进模式
         :type step_mode: str
-        :param backend: 后端
-        :type backend: str
         :param store_v_seq: 是否将每个时间步的膜电位保存到 ``self.v_seq``。当 ``step_mode = 's'`` 时，
             每个时间步结束后的膜电位会被追加到 ``self.v_seq``，直到调用 ``reset()``；每一步都会复制整个序列，
             因此该选项主要用于监控和调试
@@ -273,14 +271,13 @@ class IzhikevichNode(AdaptBaseNode):
         :type a: float
         :param b: Spike-triggered jump amplitude
         :type b: float
-        :param surrogate_function: Surrogate gradient function
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
         :param detach_reset: Whether to detach reset computation graph
         :type detach_reset: bool
         :param step_mode: Step mode, ``'s'`` or ``'m'``
         :type step_mode: str
-        :param backend: Backend
-        :type backend: str
         :param store_v_seq: Whether to store the membrane potential at each time-step in ``self.v_seq``.
             When ``step_mode = 's'``, the membrane potential after each time-step is appended to
             ``self.v_seq`` until ``reset()`` is called; every step copies the whole sequence,
@@ -301,7 +298,6 @@ class IzhikevichNode(AdaptBaseNode):
             surrogate_function,
             detach_reset,
             step_mode,
-            backend,
             store_v_seq,
         )
         self.tau = tau
@@ -338,72 +334,23 @@ class IzhikevichNode(AdaptBaseNode):
         )
         return (spike,), (v, w)
 
-    @property
-    def supported_backends(self):
-        if self.step_mode == "s":
-            return ("torch",)
-        elif self.step_mode == "m":
-            return ("torch", "cupy")
-        else:
-            raise ValueError(self.step_mode)
-
-    def multi_step_functional_forward(
-        self,
-        inputs: tuple[torch.Tensor, ...],
-        states: tuple[object, ...],
-        **kwargs: object,
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        if self.backend == "torch":
-            return super().multi_step_functional_forward(inputs, states, **kwargs)
-        elif self.backend == "cupy":
-            x_seq = inputs[0]
-            v = states[0]
-            w = states[-1]
-            spike_seq, v, w, _, _ = functional.izhikevich_multi_step_cupy(
-                x_seq,
-                v,
-                w,
-                self.tau,
-                self.v_threshold,
-                self.v_reset,
-                self.v_rest,
-                self.a,
-                self.b,
-                self.tau_w,
-                self.v_c,
-                self.a0,
-                self.detach_reset,
-                self.surrogate_function,
-                False,
-            )
-            return (spike_seq,), (v, w)
-        else:
-            raise ValueError(self.backend)
-
-    def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
-        if not self.store_v_seq or self.backend != "cupy":
-            return super().multi_step_forward(x_seq, *args, **kwargs)
-
-        states = self.materialize_states(
-            (x_seq, *args), tuple(self._memories.values()), "m"
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
+        v, w = states
+        spikes, v, w, trace, _ = functional.izhikevich_multi_step(
+            inputs[0],
+            v,
+            w,
+            self.tau,
+            self.v_threshold,
+            self.v_reset,
+            self.v_rest,
+            self.a,
+            self.b,
+            self.tau_w,
+            self.v_c,
+            self.a0,
+            self.detach_reset,
+            self.surrogate_function,
+            store_v_seq,
         )
-        spike_seq, self.v, self.w, self.v_seq, _ = (
-            functional.izhikevich_multi_step_cupy(
-                x_seq,
-                states[0],
-                states[-1],
-                self.tau,
-                self.v_threshold,
-                self.v_reset,
-                self.v_rest,
-                self.a,
-                self.b,
-                self.tau_w,
-                self.v_c,
-                self.a0,
-                self.detach_reset,
-                self.surrogate_function,
-                True,
-            )
-        )
-        return spike_seq
+        return (spikes,), (v, w), trace

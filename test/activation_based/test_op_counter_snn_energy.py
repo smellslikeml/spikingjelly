@@ -1,8 +1,10 @@
+import warnings
+
 import pytest
 import torch
 import torch.nn as nn
 
-from spikingjelly.activation_based import neuron, op_counter
+from spikingjelly.activation_based import functional, layer, neuron, op_counter
 
 
 def test_lemaire_energy_report_uses_single_authoritative_total():
@@ -70,17 +72,6 @@ def test_lemaire_runtime_counts_follow_paper_if_lif_buckets(node, expected_mac):
     assert report.breakdown_pj["ops_pj"] == pytest.approx(6 + expected_mac * 2)
 
 
-def test_lemaire_energy_profiler_bind_model_rejects_non_torch_backend_when_strict():
-    model = neuron.IFNode()
-    model._backend = "triton"
-    profiler = op_counter.LemaireEnergyProfiler(
-        config=op_counter.LemaireEnergyConfig(strict=True)
-    )
-
-    with pytest.raises(ValueError, match="only supports torch backend"):
-        profiler.bind_model(model)
-
-
 def test_lemaire_energy_strict_profiles_supported_linear():
     model = nn.Linear(4, 3, bias=False)
     x = torch.tensor([[1.0, 0.0, 1.0, 0.0]])
@@ -103,34 +94,6 @@ def test_lemaire_energy_supports_keyword_module_inputs():
 
     assert linear_report.counts["synop"] == 6
     assert neuron_report.counts["write_potential_bytes"] == x.numel() * 4
-
-
-def test_lemaire_energy_profiler_bind_model_warns_non_torch_backend_when_not_strict():
-    model = neuron.IFNode()
-    model._backend = "triton"
-    profiler = op_counter.LemaireEnergyProfiler(
-        config=op_counter.LemaireEnergyConfig(strict=False)
-    )
-
-    with pytest.warns(RuntimeWarning, match="only supports torch backend"):
-        profiler.bind_model(model)
-
-
-def test_lemaire_energy_profiler_rebind_clears_old_backend_warning():
-    unsupported = neuron.IFNode()
-    unsupported._backend = "triton"
-    profiler = op_counter.LemaireEnergyProfiler(
-        config=op_counter.LemaireEnergyConfig(strict=False)
-    )
-    with pytest.warns(RuntimeWarning, match="only supports torch backend"):
-        profiler.bind_model(unsupported)
-
-    model = nn.Linear(4, 2, bias=False)
-    profiler.bind_model(model)
-    with profiler:
-        model(torch.rand(1, 4))
-
-    assert profiler.get_report().warnings == []
 
 
 def test_lemaire_energy_conv_inference_report_has_memory_and_addressing():
@@ -406,8 +369,24 @@ def test_lemaire_energy_ignores_unsupported_functional_matmul():
 
 
 def test_lemaire_energy_strict_rejects_unknown_leaf_module():
+    class ScalingIdentity(nn.Identity):
+        def forward(self, x):
+            return x * 2.0
+
     with pytest.raises(ValueError, match="ReLU"):
         op_counter.estimate_lemaire_energy(nn.ReLU(), torch.rand(2, 4))
+    with pytest.raises(ValueError, match="Dropout"):
+        op_counter.estimate_lemaire_energy(nn.Dropout(0.5).train(), torch.rand(2, 4))
+    # A subclass of an exempt type that adds arithmetic is not exempt.
+    with pytest.raises(ValueError, match="ScalingIdentity"):
+        op_counter.estimate_lemaire_energy(ScalingIdentity(), torch.rand(2, 4))
+
+    report = op_counter.estimate_lemaire_energy(
+        ScalingIdentity(),
+        torch.rand(2, 4),
+        config=op_counter.LemaireEnergyConfig(strict=False),
+    )
+    assert any("ScalingIdentity" in message for message in report.warnings)
 
 
 def test_lemaire_energy_rejects_neurons_outside_paper_scope():
@@ -483,3 +462,42 @@ def test_training_related_legacy_arguments_are_rejected():
             loss_fn=loss_fn,
             optimizer=optimizer,
         )
+
+
+@pytest.mark.parametrize(
+    "stateless",
+    [
+        nn.Flatten(),
+        nn.Identity(),
+        nn.Dropout(0.5),
+        layer.Dropout(0.5),
+        layer.Dropout2d(0.5),
+    ],
+    ids=[
+        "torch-flatten",
+        "torch-identity",
+        "torch-dropout",
+        "sj-dropout",
+        "sj-dropout2d",
+    ],
+)
+def test_lemaire_strict_accepts_modules_without_arithmetic(stateless):
+    model = nn.Sequential(
+        layer.Conv2d(1, 2, 3, bias=False),
+        neuron.IFNode(),
+        stateless,
+        layer.Flatten(),
+        layer.Linear(2 * 4 * 4, 3, bias=False),
+        neuron.IFNode(),
+    ).eval()
+    reference = nn.Sequential(*[m for m in model if m is not stateless]).eval()
+    x = (torch.rand(1, 1, 6, 6) > 0.5).float()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        report = op_counter.estimate_lemaire_energy(model, x)
+    functional.reset_net(model)
+    expected = op_counter.estimate_lemaire_energy(reference, x)
+
+    assert report.total_pj == expected.total_pj
+    assert report.warnings == []

@@ -15,7 +15,6 @@ import torch.distributed.device_mesh as device_mesh
 import torch.nn as nn
 from torch.utils.data import TensorDataset
 
-from spikingjelly.activation_based import base as activation_base
 from spikingjelly.activation_based import functional, layer, neuron, surrogate
 from spikingjelly.activation_based._cuda_graph import validate_cuda_graph_model
 from spikingjelly.activation_based.distributed import vision
@@ -298,7 +297,7 @@ assert nodes and all(type(node) is neuron.IFNode for node in nodes)
 assert all(node.v_threshold == 0.7 for node in nodes)
 assert all(isinstance(node.surrogate_function, surrogate.Rect) for node in nodes)
 assert all(node.surrogate_function.alpha == 1.5 for node in nodes)
-assert logits.shape == (1, 1, 2) and torch.isfinite(logits).all()
+assert logits.shape == (1, 2) and torch.isfinite(logits).all()
 torch.testing.assert_close(
     logits.cpu(), torch.load(reference_path, weights_only=True), rtol=0, atol=0
 )
@@ -651,18 +650,15 @@ def test_vision_prediction_merge_cleans_failed_temporary_file(tmp_path):
 @pytest.mark.parametrize(
     "model_config",
     [
-        SEWResNet34Config(image_size=32, num_classes=3, neuron_backend="triton"),
+        SEWResNet34Config(image_size=32, num_classes=3),
         SpikformerConfig(
             image_height=32,
             image_width=32,
             num_classes=3,
-            neuron_backend="triton",
         ),
     ],
 )
-def test_vision_builder_sets_step_mode_before_triton_backend(monkeypatch, model_config):
-    monkeypatch.setattr(activation_base, "check_backend_library", lambda _backend: None)
-
+def test_vision_builder_uses_automatic_neuron_dispatch(model_config):
     model = model_config.get_builder_cls()(model_config)._build_canonical_model()
     nodes = [
         module for module in model.modules() if isinstance(module, neuron.BaseNode)
@@ -670,12 +666,12 @@ def test_vision_builder_sets_step_mode_before_triton_backend(monkeypatch, model_
 
     assert nodes
     assert all(module.step_mode == "m" for module in nodes)
-    assert all(module.backend == "triton" for module in nodes)
+    assert all(not hasattr(module, "backend") for module in nodes)
 
 
 @pytest.mark.parametrize(
     ("attribute", "value", "message"),
-    [("backend", "cupy", "CuPy"), ("store_v_seq", True, "store_v_seq")],
+    [("store_v_seq", True, "store_v_seq")],
 )
 def test_vision_cuda_graph_rejects_unsafe_model_state(attribute, value, message):
     model = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
@@ -983,6 +979,119 @@ def test_forward_pipeline_sends_declared_dtype(monkeypatch):
     assert sent[0].dtype == torch.bfloat16
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 4,
+    reason="four CUDA devices are required",
+)
+def test_pp4_repeated_inference_matches_canonical_and_resets_state(tmp_path):
+    script = tmp_path / "pp4_inference.py"
+    script.write_text(
+        """
+import json
+import os
+from pathlib import Path
+import sys
+
+import torch
+import torch.distributed as dist
+
+from spikingjelly.activation_based import functional, neuron
+from spikingjelly.activation_based.distributed.vision import NeuronConfig
+from spikingjelly.activation_based.distributed.vision.inference import _ForwardPipeline
+from spikingjelly.activation_based.model.spikformer import (
+    SpikformerBuilder, SpikformerConfig,
+)
+
+torch.set_num_threads(1)
+torch.manual_seed(1234)
+torch.backends.cudnn.benchmark = False
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.allow_tf32 = False
+torch.backends.cuda.matmul.allow_tf32 = False
+rank = int(os.environ["LOCAL_RANK"])
+device = torch.device("cuda", rank)
+torch.cuda.set_device(device)
+dist.init_process_group("nccl", device_id=device)
+try:
+    config = SpikformerConfig(
+        time_steps=2, num_classes=10, image_height=32, image_width=32,
+        neuron_config=NeuronConfig(
+            class_path="spikingjelly.activation_based.neuron.lif.LIFNode",
+            kwargs={"v_threshold": 0.1},
+        ),
+    )
+    builder = SpikformerBuilder(config)
+    canonical = builder._build_canonical_model().eval()
+    state = canonical.state_dict()
+    stage, _, input_shape, _ = builder.build_for_inference(
+        state, process_group=None, pipeline_rank=rank, pipeline_size=4,
+        pipeline_microbatches=2, device=device, micro_batch_size=4,
+    )
+    stage.eval()
+    pipeline = _ForwardPipeline(
+        stage, process_group=dist.group.WORLD, pipeline_rank=rank,
+        pipeline_size=4, microbatches=2,
+        input_shape=(input_shape[0], *input_shape[2:]) if rank == 0 else input_shape,
+        communication_dtype=torch.float32, device=device,
+        time_steps=2 if rank == 0 else None,
+    )
+    images = torch.linspace(-1, 1, 4 * 3 * 32 * 32, device=device).reshape(
+        4, 3, 32, 32,
+    )
+    if rank == 3:
+        canonical.to(device)
+
+    with torch.no_grad():
+        first = None
+        for iteration in range(6):
+            value = images if iteration % 2 == 0 else images.flip(-1) * -0.5
+            actual = pipeline.step(value if rank == 0 else None)
+            nodes = [m for m in stage.modules() if isinstance(m, neuron.BaseNode)]
+            assert nodes and all(not isinstance(m.v, torch.Tensor) for m in nodes)
+            if rank == 3:
+                expected = []
+                for chunk in value.chunk(2):
+                    functional.reset_net(canonical)
+                    expected.append(canonical(chunk))
+                torch.testing.assert_close(
+                    actual, torch.cat(expected), rtol=1e-4, atol=1e-5,
+                )
+                if iteration == 0:
+                    first = actual.clone()
+                elif iteration == 1:
+                    assert not torch.equal(actual, first)
+                elif iteration % 2 == 0:
+                    torch.testing.assert_close(actual, first, rtol=0, atol=0)
+    torch.cuda.synchronize(device)
+    output = Path(sys.argv[1])
+    (output / f"pp4-rank-{rank}.json").write_text(json.dumps({
+        "rank": rank, "iterations": 6, "microbatches": 2,
+        "gpu": torch.cuda.get_device_name(device),
+        "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+        "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
+    }, indent=2))
+finally:
+    dist.destroy_process_group()
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc_per_node=4",
+            str(script),
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_vision_inference_preserves_early_configuration_error(monkeypatch):
     config = vision.EvaluationConfig(
         artifact=Path("artifact.pt"),
@@ -1232,11 +1341,21 @@ def test_sew_resnet34_single_step_matches_multi_step():
 
 
 @pytest.mark.parametrize("legacy_precision", [False, True])
-def test_vision_checkpoint_restores_rng(tmp_path, monkeypatch, legacy_precision):
-    from torch.distributed.checkpoint import state_dict as dcp_state_dict
+@pytest.mark.parametrize("legacy_load", [False, True])
+def test_vision_checkpoint_restores_rng(
+    tmp_path, monkeypatch, legacy_precision, legacy_load
+):
+    import torch.distributed.checkpoint as dcp
 
     model = nn.Linear(2, 2)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    model(torch.ones(1, 2)).sum().backward()
+    optimizer.step()
+    saved_weights = {name: value.clone() for name, value in model.state_dict().items()}
+    saved_momentum = {
+        name: optimizer.state[param]["momentum_buffer"].clone()
+        for name, param in model.named_parameters()
+    }
     scaler = torch.amp.GradScaler("cuda", enabled=False)
     config = vision.TrainingConfig(
         model=SEWResNet34Config(),
@@ -1259,12 +1378,6 @@ def test_vision_checkpoint_restores_rng(tmp_path, monkeypatch, legacy_precision)
         "set_rng_state",
         lambda state: restored.setdefault("cuda", state),
     )
-    monkeypatch.setattr(
-        dcp_state_dict,
-        "set_state_dict",
-        lambda *_args, **_kwargs: None,
-    )
-
     checkpoint = tmp_path / "checkpoint"
     future = training._save_checkpoint(
         checkpoint,
@@ -1282,6 +1395,17 @@ def test_vision_checkpoint_restores_rng(tmp_path, monkeypatch, legacy_precision)
         dp_rank=0,
     )
     future.result()
+    with torch.no_grad():
+        for param in model.parameters():
+            param.add_(1)
+            optimizer.state[param]["momentum_buffer"].zero_()
+    optimizer.param_groups[0]["lr"] = 0.7
+    if legacy_load:
+
+        def load_without_no_dist(state_dict, *, checkpoint_id):
+            raise AssertionError("Rank-local load must not use collective loading")
+
+        monkeypatch.setattr(dcp, "load", load_without_no_dist)
     if legacy_precision:
         recipe_path = checkpoint / "config.json"
         recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
@@ -1301,6 +1425,15 @@ def test_vision_checkpoint_restores_rng(tmp_path, monkeypatch, legacy_precision)
     assert progress == (2, 1, 3)
     assert torch.equal(restored["torch"], cpu_rng)
     assert torch.equal(restored["cuda"], cuda_rng)
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param, saved_weights[name], rtol=0, atol=0)
+        torch.testing.assert_close(
+            optimizer.state[param]["momentum_buffer"],
+            saved_momentum[name],
+            rtol=0,
+            atol=0,
+        )
+    assert optimizer.param_groups[0]["lr"] == 0.1
 
 
 def test_legacy_checkpoint_precision_does_not_inherit_new_triton_fields(tmp_path):
@@ -1309,8 +1442,8 @@ def test_legacy_checkpoint_precision_does_not_inherit_new_triton_fields(tmp_path
         dataset_builder="package.datasets.build",
         precision=PrecisionConfig(
             mode="bf16",
-            triton_storage="bf16",
-            triton_fwd="bf16",
+            neuron_storage="bf16",
+            neuron_fwd="bf16",
         ),
     )
     checkpoint = tmp_path / "checkpoint"
@@ -1407,7 +1540,10 @@ def test_vision_async_checkpoint_does_not_collect_interrupts(monkeypatch):
 
 
 def test_spikformer_pipeline_keeps_every_transformer_block():
-    model = spikformer_s(img_size_h=32, img_size_w=32)
+    torch.manual_seed(860)
+    model = spikformer_s(
+        T=2, img_size_h=32, img_size_w=32, num_classes=7, v_threshold=0.1
+    ).eval()
 
     stages = [_pipeline_stage(model, rank, 4) for rank in range(4)]
     block_counts = [
@@ -1416,6 +1552,18 @@ def test_spikformer_pipeline_keeps_every_transformer_block():
     ]
 
     assert block_counts == [0, 2, 2, 2]
+
+    pipeline = nn.Sequential(*stages)
+    sequence = torch.randn(2, 3, 3, 32, 32)
+    with torch.no_grad():
+        expected = model(sequence)
+        outputs = []
+        for chunk in sequence.chunk(2, dim=1):
+            functional.reset_net(model)
+            outputs.append(pipeline(chunk))
+    per_step = torch.cat(outputs, dim=1)
+    assert per_step.shape == (2, 3, 7)
+    torch.testing.assert_close(execution._classification_logits(per_step), expected)
 
 
 def test_four_block_spikformer_rejects_pipeline_size_four():
@@ -1535,9 +1683,9 @@ def test_training_config_round_trips_precision_config():
         precision=PrecisionConfig(
             mode="fp8",
             fp8_recipe="delayed",
-            triton_storage="float8_e4m3fn",
-            triton_fwd="bf16",
-            triton_bwd="fp16",
+            neuron_storage="float8_e4m3fn",
+            neuron_fwd="bf16",
+            neuron_bwd="fp16",
         ),
     )
     assert vision.TrainingConfig.from_dict(config.as_dict()) == config

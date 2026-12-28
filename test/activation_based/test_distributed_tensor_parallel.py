@@ -1,7 +1,9 @@
 import copy
 import os
 import tempfile
+from datetime import timedelta
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -14,7 +16,7 @@ from spikingjelly.activation_based.distributed.tensor_parallel import (
 from spikingjelly.activation_based.memopt import checkpoint_module
 
 
-def _vision_tp_worker(rank: int, store_path: str) -> None:
+def _vision_tp_worker(rank: int, store_path: str, device_type: str) -> None:
     from spikingjelly.activation_based.model.sew_resnet import (
         SEWResNet34Builder,
         SEWResNet34Config,
@@ -24,11 +26,19 @@ def _vision_tp_worker(rank: int, store_path: str) -> None:
         SpikformerConfig,
     )
 
+    device = (
+        torch.device(device_type, rank)
+        if device_type == "cuda"
+        else torch.device("cpu")
+    )
+    if device_type == "cuda":
+        torch.cuda.set_device(device)
     dist.init_process_group(
-        "gloo",
+        "nccl" if device_type == "cuda" else "gloo",
         init_method=f"file://{store_path}",
         rank=rank,
         world_size=2,
+        timeout=timedelta(seconds=120),
     )
     try:
         cases = (
@@ -54,7 +64,7 @@ def _vision_tp_worker(rank: int, store_path: str) -> None:
                 pipeline_rank=0,
                 pipeline_size=1,
                 pipeline_microbatches=1,
-                device=torch.device("cpu"),
+                device=device,
                 micro_batch_size=1,
                 memopt_level=0,
                 memopt_compress_inputs=False,
@@ -67,7 +77,7 @@ def _vision_tp_worker(rank: int, store_path: str) -> None:
                 pipeline_rank=0,
                 pipeline_size=1,
                 pipeline_microbatches=1,
-                device=torch.device("cpu"),
+                device=device,
                 micro_batch_size=1,
                 memopt_level=0,
                 memopt_compress_inputs=False,
@@ -77,7 +87,7 @@ def _vision_tp_worker(rank: int, store_path: str) -> None:
             candidate.eval()
             torch.manual_seed(19)
             x_reference = torch.randn(
-                config.time_steps, 1, 3, 32, 32, requires_grad=True
+                config.time_steps, 1, 3, 32, 32, device=device, requires_grad=True
             )
             x_candidate = x_reference.detach().clone().requires_grad_(True)
 
@@ -87,23 +97,43 @@ def _vision_tp_worker(rank: int, store_path: str) -> None:
             reference_output.square().mean().backward()
             candidate_output.square().mean().backward()
             torch.testing.assert_close(x_candidate.grad, x_reference.grad)
+
+            if isinstance(config, SpikformerConfig):
+                assert candidate_output.shape == (1, 7)
+                functional.reset_net(reference)
+                functional.reset_net(candidate)
+                dense_steps = reference.head(reference.forward_features(x_reference))
+                tp_steps = candidate.head(candidate.forward_features(x_candidate))
+                torch.testing.assert_close(tp_steps, dense_steps)
+                torch.testing.assert_close(
+                    torch.autograd.grad(tp_steps.square().mean(), x_candidate),
+                    torch.autograd.grad(dense_steps.square().mean(), x_reference),
+                )
     finally:
         dist.destroy_process_group()
 
 
-def _channel_tp_worker(rank: int, store_path: str) -> None:
+def _channel_tp_worker(rank: int, store_path: str, device_type: str) -> None:
+    device = (
+        torch.device(device_type, rank)
+        if device_type == "cuda"
+        else torch.device("cpu")
+    )
+    if device_type == "cuda":
+        torch.cuda.set_device(device)
     dist.init_process_group(
-        "gloo",
+        "nccl" if device_type == "cuda" else "gloo",
         init_method=f"file://{store_path}",
         rank=rank,
         world_size=2,
+        timeout=timedelta(seconds=120),
     )
     try:
         torch.manual_seed(7)
-        conv1 = layer.Conv2d(4, 8, kernel_size=1, bias=False, step_mode="m")
-        bn1 = layer.BatchNorm2d(8, step_mode="m")
-        spike = neuron.IFNode(step_mode="m")
-        conv2 = layer.Conv2d(8, 6, kernel_size=1, bias=True, step_mode="m")
+        conv1 = layer.Conv2d(4, 8, kernel_size=1, bias=False, step_mode="m").to(device)
+        bn1 = layer.BatchNorm2d(8, step_mode="m").to(device)
+        spike = neuron.IFNode(step_mode="m").to(device)
+        conv2 = layer.Conv2d(8, 6, kernel_size=1, bias=True, step_mode="m").to(device)
 
         local_conv1 = ChannelShardConv2d(
             copy.deepcopy(conv1), dist.group.WORLD, "colwise"
@@ -114,7 +144,7 @@ def _channel_tp_worker(rank: int, store_path: str) -> None:
             copy.deepcopy(conv2), dist.group.WORLD, "rowwise"
         )
 
-        x_reference = torch.randn(3, 2, 4, 5, 5, requires_grad=True)
+        x_reference = torch.randn(3, 2, 4, 5, 5, device=device, requires_grad=True)
         x_local = x_reference.detach().clone().requires_grad_(True)
         reference = conv2(spike(bn1(conv1(x_reference))))
         candidate = local_conv2(local_spike(local_bn1(local_conv1(x_local))))
@@ -140,14 +170,46 @@ def _channel_tp_worker(rank: int, store_path: str) -> None:
         dist.destroy_process_group()
 
 
-def test_channel_tp_matches_dense_multistep_forward_and_backward():
+@pytest.mark.parametrize(
+    "device_type",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+                reason="two CUDA devices are required",
+            ),
+        ),
+    ],
+)
+def test_channel_tp_matches_dense_multistep_forward_and_backward(device_type):
     with tempfile.TemporaryDirectory() as directory:
         mp.spawn(
             _channel_tp_worker,
-            args=(os.path.join(directory, "store"),),
+            args=(os.path.join(directory, "store"), device_type),
             nprocs=2,
             join=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("training", "track_running_stats"), [(False, True), (True, False)]
+)
+def test_channel_shard_batch_norm_accepts_cumulative_momentum(
+    training, track_running_stats
+):
+    torch.manual_seed(0)
+    source = layer.BatchNorm2d(
+        4, momentum=None, track_running_stats=track_running_stats
+    ).train(training)
+    batch_norm = ChannelShardBatchNorm2d(copy.deepcopy(source), None).train(training)
+    for _ in range(2):
+        x = torch.randn(2, 4, 3, 3)
+        torch.testing.assert_close(batch_norm(x), source(x))
+    if track_running_stats:
+        torch.testing.assert_close(batch_norm.running_mean, source.running_mean)
+        torch.testing.assert_close(batch_norm.running_var, source.running_var)
 
 
 def test_channel_shard_batch_norm_updates_stats_once_under_memopt():
@@ -161,11 +223,24 @@ def test_channel_shard_batch_norm_updates_stats_once_under_memopt():
     assert batch_norm.num_batches_tracked.item() == 1
 
 
-def test_builtin_vision_tensor_parallel_strategies_match_dense_models():
+@pytest.mark.parametrize(
+    "device_type",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+                reason="two CUDA devices are required",
+            ),
+        ),
+    ],
+)
+def test_builtin_vision_tensor_parallel_strategies_match_dense_models(device_type):
     with tempfile.TemporaryDirectory() as directory:
         mp.spawn(
             _vision_tp_worker,
-            args=(os.path.join(directory, "store"),),
+            args=(os.path.join(directory, "store"), device_type),
             nprocs=2,
             join=True,
         )

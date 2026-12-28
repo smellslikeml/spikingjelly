@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 
 from .. import functional, surrogate
@@ -11,12 +13,9 @@ class ILIFNode(LIFNode):
         self,
         tau: float = 4.0 / 3.0,
         v_threshold: float = 1.0,
-        surrogate_function: surrogate.MultiLevelSpikeCount = surrogate.MultiLevelSpikeCount(
-            4
-        ),
+        surrogate_function: Optional[surrogate.MultiLevelSpikeCount] = None,
         detach_reset: bool = False,
         step_mode: str = "s",
-        backend: str = "torch",
         store_v_seq: bool = False,
     ) -> None:
         r"""
@@ -133,23 +132,20 @@ class ILIFNode(LIFNode):
         :type v_threshold: float
         :param surrogate_function: 多级整数发放函数，必须是 ``spiking=True`` 的
             :class:`~spikingjelly.activation_based.surrogate.MultiLevelSpikeCount`。
-            ``max_spike_count`` 和矩形替代梯度区间均由该对象配置。默认为
+            ``max_spike_count`` 和矩形替代梯度区间均由该对象配置。默认情况下（``None``），每个实例都有独立的
             ``MultiLevelSpikeCount(4)``，对应 :math:`D=4` 和梯度区间 ``[0, 4]``
-        :type surrogate_function: surrogate.MultiLevelSpikeCount
+        :type surrogate_function: Optional[surrogate.MultiLevelSpikeCount]
         :param detach_reset: 是否在反向传播时分离 reset 中的发放值，默认为
             ``False``
         :type detach_reset: bool
         :param step_mode: 步进模式，``"s"`` 为单步，``"m"`` 为多步，默认为
             ``"s"``
         :type step_mode: str
-        :param backend: 后端名称。单步模式仅支持 ``"torch"``；多步模式支持
-            ``"torch"`` 和 ``"triton"``，默认为 ``"torch"``
-        :type backend: str
         :param store_v_seq: 是否将每个输入步后的膜电位保存到 ``self.v_seq``，默认为
             ``False``。单步模式下膜电位会逐步追加，直到调用 ``reset()``；每一步都会
             复制整个序列，因此该选项主要用于监控和调试
         :type store_v_seq: bool
-        :raises ValueError: 当 ``surrogate_function`` 不是
+        :raises ValueError: 当传入的 ``surrogate_function`` 既非 ``None`` 也非
             ``MultiLevelSpikeCount`` 或 ``surrogate_function.spiking=False`` 时
 
         ----
@@ -284,27 +280,25 @@ class ILIFNode(LIFNode):
             :class:`~spikingjelly.activation_based.surrogate.MultiLevelSpikeCount`
             with ``spiking=True``. Its ``max_spike_count`` and rectangular
             surrogate-gradient window define the corresponding neuron settings.
-            Defaults to ``MultiLevelSpikeCount(4)``, giving :math:`D=4` and the
-            gradient window ``[0, 4]``
-        :type surrogate_function: surrogate.MultiLevelSpikeCount
+            The default ``None`` creates a new ``MultiLevelSpikeCount(4)`` per
+            instance with :math:`D=4` and gradient window ``[0, 4]``
+        :type surrogate_function: Optional[surrogate.MultiLevelSpikeCount]
         :param detach_reset: Whether to detach the emitted value used by reset in
             backward; defaults to ``False``
         :type detach_reset: bool
         :param step_mode: Step mode, ``"s"`` or ``"m"``; defaults to ``"s"``
         :type step_mode: str
-        :param backend: Backend name. Single-step mode supports ``"torch"`` only;
-            multi-step mode supports ``"torch"`` and ``"triton"``; defaults to
-            ``"torch"``
-        :type backend: str
         :param store_v_seq: Whether to store the membrane voltage after each input
             step in ``self.v_seq``; defaults to ``False``. In single-step mode the
             voltage is appended step by step until ``reset()`` is called and every
             step copies the whole sequence, so this option is meant for monitoring
             and debugging
         :type store_v_seq: bool
-        :raises ValueError: If ``surrogate_function`` is not
-            ``MultiLevelSpikeCount`` or if ``surrogate_function.spiking=False``
+        :raises ValueError: If the supplied surrogate is not a spiking
+            ``MultiLevelSpikeCount``.
         """
+        if surrogate_function is None:
+            surrogate_function = surrogate.MultiLevelSpikeCount(4)
         if (
             not isinstance(surrogate_function, surrogate.MultiLevelSpikeCount)
             or not surrogate_function.spiking
@@ -321,13 +315,8 @@ class ILIFNode(LIFNode):
             surrogate_function=surrogate_function,
             detach_reset=detach_reset,
             step_mode=step_mode,
-            backend=backend,
             store_v_seq=store_v_seq,
         )
-
-    @property
-    def supported_backends(self) -> tuple[str, ...]:
-        return ("torch",) if self.step_mode == "s" else ("torch", "triton")
 
     def single_step_functional_forward(
         self,
@@ -348,49 +337,15 @@ class ILIFNode(LIFNode):
         )
         return (spike,), (v, *states[1:])
 
-    def multi_step_functional_forward(
-        self,
-        inputs: tuple[torch.Tensor, ...],
-        states: tuple[object, ...],
-        **kwargs: object,
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        x_seq = inputs[0]
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
         v = states[0]
-
-        if self.backend == "triton":
-            spike_seq, v, _ = functional.ilif_multi_step_triton(
-                x_seq,
-                v,
-                self.tau,
-                self.v_threshold,
-                self.surrogate_function,
-                self.detach_reset,
-            )
-        elif self.backend == "torch":
-            return super().multi_step_functional_forward(inputs, states, **kwargs)
-        else:
-            raise ValueError(self.backend)
-
-        return (spike_seq,), (v,)
-
-    def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
-        if not self.store_v_seq or self.backend == "torch":
-            return super().multi_step_forward(x_seq, *args, **kwargs)
-
-        states = self.materialize_states(
-            (x_seq, *args), tuple(self._memories.values()), "m"
-        )
-        if self.backend != "triton":
-            raise ValueError(self.backend)
-        spike_seq, v, v_seq = functional.ilif_multi_step_triton(
-            x_seq,
-            states[0],
+        spikes, v, trace = functional.ilif_multi_step(
+            inputs[0],
+            v,
             self.tau,
             self.v_threshold,
             self.surrogate_function,
             self.detach_reset,
-            store_v_seq=True,
+            store_v_seq,
         )
-        self.v = v
-        self.v_seq = v_seq
-        return spike_seq
+        return (spikes,), (v, *states[1:]), trace

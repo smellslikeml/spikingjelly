@@ -1,16 +1,13 @@
 Neuron State Updates
 ++++++++++++++++++++
 
-``*_step`` 表示一次完整状态更新。``*_multi_step`` 仅表示具有独立序列实现的路径；
-backend 专用路径在函数名中标明 backend。
+按设备查询普通内核及其可用性见 :func:`neuron_implementation`。
+强制选择实现的环境变量与使用示例见 :doc:`/tutorials/cn/triton_backend`。
 
-----
-
-``*_step`` denotes one complete state update. ``*_multi_step`` is reserved for an
-independently implemented sequence path, with backend-specific paths naming the
-backend explicitly.
+See :func:`neuron_implementation` to query the ordinary kernel selection for
+a device. See :doc:`/tutorials/en/triton_backend` for provider overrides and
+examples.
 
 .. automodule:: spikingjelly.activation_based.functional.neuron
    :members:
    :undoc-members:
-   :show-inheritance:

@@ -5,19 +5,17 @@ Author: `Yifan Huang (AllenYolk) <https://github.com/AllenYolk>`_
 
 中文版： :doc:`../cn/nir_exchange`
 
-`Neuromorphic intermediate representation (NIR) <https://neuroir.org/docs/index.html>`_ is a set of computational primitives that describes SNN modules and their connections in the form of graphs (nodes and edges), and is designed to be shared across different neuromorphic frameworks and technology stacks. At present, NIR `is supported by multiple simulators and hardware platforms <https://neuroir.org/docs/support.html>`_. SpikingJelly's ``nir_exchange`` package enables bidirectional conversion between supported SpikingJelly models and NIR graphs.
+`Neuromorphic intermediate representation (NIR) <https://neuroir.org/docs/index.html>`_ is a set of computational primitives that describes SNN modules and their connections in the form of graphs (nodes and edges), and is designed to be shared across different neuromorphic frameworks and technology stacks. At present, NIR `is supported by multiple simulators and hardware platforms <https://neuroir.org/docs/support/>`_. SpikingJelly's ``nir_exchange`` package enables bidirectional conversion between supported SpikingJelly models and NIR graphs.
 
 .. figure:: ../../_static/tutorials/nir_exchange/nir-schema.png
     :width: 100%
 
-    Image source: `What is the Neuromorphic Intermediate Representation (NIR)? <https://neuroir.org/docs/what.html>`_
+    Image source: `What is the Neuromorphic Intermediate Representation (NIR)? <https://neuroir.org/docs/what/>`_
 
-The ``nir_exchange`` package provides two key interfaces:
+The ``nir_exchange`` package provides two conversion interfaces:
 
 * :func:`export_to_nir <spikingjelly.activation_based.nir_exchange.to_nir.export_to_nir>` : export a SpikingJelly model to an NIR graph;
 * :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.from_nir.import_from_nir>` : convert an NIR graph to a SpikingJelly model.
-
-This tutorial provides a detailed introduction to these two functions.
 
 .. note::
 
@@ -25,23 +23,26 @@ This tutorial provides a detailed introduction to these two functions.
 
     .. code:: shell
 
-        pip install "spikingjelly[nir]"
+        uv pip install "spikingjelly[nir]"
 
 From SpikingJelly to NIR
 ============================
 
-Due to limited development resources and the fact that NIR itself can only represent a small number of module types, the current :func:`export_to_nir <spikingjelly.activation_based.nir_exchange.to_nir.export_to_nir>` function supports conversion only for the following SpikingJelly / PyTorch modules:
+:func:`export_to_nir <spikingjelly.activation_based.nir_exchange.to_nir.export_to_nir>` supports the following modules:
 
 * ``torch.nn.Linear``, :class:`layer.Linear <spikingjelly.activation_based.layer.Linear>`
 * ``torch.nn.Conv1d``, :class:`layer.Conv1d <spikingjelly.activation_based.layer.Conv1d>`
 * ``torch.nn.Conv2d``, :class:`layer.Conv2d <spikingjelly.activation_based.layer.Conv2d>`
 * ``torch.nn.AvgPool2d``, :class:`layer.AvgPool2d <spikingjelly.activation_based.layer.AvgPool2d>`
+* ``torch.nn.AdaptiveAvgPool2d``, :class:`layer.AdaptiveAvgPool2d <spikingjelly.activation_based.layer.AdaptiveAvgPool2d>`
+* ``ann2snn.modules.VoltageScaler``, ``ann2snn.modules.ChannelVoltageScaler``
+* :class:`layer.Delay <spikingjelly.activation_based.layer.Delay>`
 * ``torch.nn.Flatten``, :class:`layer.Flatten <spikingjelly.activation_based.layer.Flatten>`
 * :class:`IFNode <spikingjelly.activation_based.neuron.IFNode>`
 * :class:`LIFNode <spikingjelly.activation_based.neuron.LIFNode>` and :class:`ParametricLIFNode <spikingjelly.activation_based.neuron.ParametricLIFNode>`
 * :class:`CUBALIFNode <spikingjelly.activation_based.neuron.CUBALIFNode>`
 
-Consider the following SNN model as an example:
+First, build an SNN that takes images shaped ``[B, 3, 32, 32]``, where ``B`` is the batch size:
 
 .. code:: python
 
@@ -57,7 +58,7 @@ Consider the following SNN model as an example:
         neuron.ParametricLIFNode(10., decay_input=False, v_reset=0.0),
     )
 
-To demonstrate compatibility, this example deliberately mixes native PyTorch stateless layers ``nn.AvgPool2d, nn.Linear`` with the SpikingJelly-wrapped stateless layers ``layer.Conv2d, layer.Flatten``. In addition, two neuron models, ``neuron.IFNode`` and ``neuron.ParametricLIFNode``, are used in this example.
+You can mix native PyTorch and SpikingJelly layers. Here, ``nn.AvgPool2d`` and ``nn.Linear`` work alongside ``layer.Conv2d`` and ``layer.Flatten``, with IF and parametric LIF neurons.
 
 By calling :func:`export_to_nir <spikingjelly.activation_based.nir_exchange.to_nir.export_to_nir>`, the above model can be converted into an NIR graph and saved as an HDF5 file:
 
@@ -79,7 +80,10 @@ The meanings of the parameters of :func:`export_to_nir <spikingjelly.activation_
 * ``net``: the SpikingJelly model;
 * ``example_input``: an example input to the model, used to determine the input and output shapes of submodules;
 * ``save_path``: the path to the HDF5 file used to save the NIR graph (if ``None``, the graph is not saved);
-* ``dt``: the simulation time step used in NIR. It is recommended to set this value to ``1e-4`` in order to align with other frameworks that support NIR.
+* ``dt`` is a finite positive step duration in seconds, defaulting to ``1e-4``. Use the same value when importing.
+* ``fuse_bn=True`` folds BatchNorm directly after a matching Conv1d or Conv2d in evaluation mode. The default is ``False``.
+
+Unsupported-layer diagnostics name called unmapped FX leaves and built-in SpikingJelly atomic step layers, including batch normalization and max pooling. Known built-in layers that cannot be traced fail immediately; other layer diagnostics are reported after a successful trace. Model, custom-module, and container tracing errors propagate unchanged. Unused modules and evaluation-mode ``layer.Dropout`` sublayers do not prevent export. These diagnostics do not validate arbitrary FX operations.
 
 After execution, a file named ``example.nir`` will appear in the current directory, containing the HDF5-encoded NIR graph. The output printed in the terminal is roughly as follows:
 
@@ -93,7 +97,7 @@ After execution, a file named ``example.nir`` will appear in the current directo
 
             '_1': IF(r=array(...), v_threshold=array(...), v_reset=array(...), input_type={'input': array([16, 32, 32])}, output_type={'output': array([16, 32, 32])}, metadata={}),
 
-            '_2': AvgPool2d(kernel_size=(2, 2), stride=(2, 2), padding=0, metadata={}),
+            '_2': AvgPool2d(kernel_size=array([2, 2]), stride=array([2, 2]), padding=array([0, 0]), metadata={}),
 
             '_3': Flatten(input_type={'input': array([16, 16, 16])}, start_dim=0, end_dim=-1, output_type={'output': array([4096])}, metadata={}),
 
@@ -114,28 +118,100 @@ After execution, a file named ``example.nir`` will appear in the current directo
         metadata={}
     )
 
-Here, only the structure of the ``NIRGraph`` is shown. As can be seen, an NIR graph consists of nodes (``nodes``) and edges (``edges``). Nodes correspond to SNN modules, while edges indicate the input-output relationships between nodes.
+An NIR graph contains nodes (``nodes``) and edges (``edges``). Nodes correspond to SNN modules, and edges describe data flow between them. The output above omits parameter array values.
 
 .. note::
 
-    The original ``ParametricLIFNode`` in the model is converted into a ``nir.LIF`` node. This is reasonable because once the membrane time constant ``tau`` is fixed, a PLIF neuron degenerates into an LIF neuron.
+    Export converts ``ParametricLIFNode`` to ``nir.LIF`` using the membrane time constant ``tau`` at export time. After importing, the time constant is no longer a learnable parameter.
+    In the parameter's original dtype, ``sigmoid(w)`` must lie strictly between 0 and 1 for the time constant to be finite and longer than one step.
 
 .. note::
 
-    Unlike PyTorch and SpikingJelly models, most nodes in an ``NIRGraph`` explicitly contain **input and output shape** information. For example, the ``'_3': Flatten(...)`` node in the above example specifies an input shape of ``[16, 16, 16]`` and an output shape of ``[4096]``; the ``'_5': LIF(...)`` node has both input and output shapes equal to ``[10]``. Clearly, the shape information in an NIR graph does not include the time dimension ``T`` or the batch dimension ``B``. In other words, NIR **describes the model structure for a single sample at a single time step only**.
+    NIR nodes record input and output shapes for one sample at one time step. For example, ``'_3': Flatten(...)`` flattens ``[16, 16, 16]`` to ``[4096]``, and ``'_5': LIF(...)`` has input and output shapes of ``[10]``. These shapes exclude the time dimension ``T`` and batch dimension ``B``.
 
-    Submodules in PyTorch / SpikingJelly models do not carry input-output shape information, whereas NIR graphs require it. To obtain such shape information, :func:`export_to_nir <spikingjelly.activation_based.nir_exchange.to_nir.export_to_nir>` requires the user to provide ``example_input``. ``example_input`` may include a time or batch dimension, depending on the requirements of the PyTorch / SpikingJelly model. Internally, :func:`export_to_nir <spikingjelly.activation_based.nir_exchange.to_nir.export_to_nir>` invokes PyTorch’s `ShapeProp <https://github.com/pytorch/pytorch/blob/main/torch/fx/passes/shape_prop.py>`_ utility to infer input and output shapes.
+    When providing ``example_input``, include the batch and time dimensions required by your model, and match its device and data type. The export function runs the example input through PyTorch's `ShapeProp <https://github.com/pytorch/pytorch/blob/main/torch/fx/passes/shape_prop.py>`_ to infer layer shapes.
+
 
 .. warning::
 
-    NIR cannot distinguish SpikingJelly's soft reset from hard reset, so neurons with ``v_reset=None`` are rejected. Grouped convolutions and pooling options without an exact NIR representation are also rejected.
+    Tracing and shape inference temporarily replace registered memories, including
+    delay queues. Wait for training and inference on that instance to finish and keep
+    it idle during export, or export a separate instance. Restoring registered memories
+    and neuron ``v_seq`` references can discard concurrent updates. Protect or restore
+    other mutable attributes yourself, such as Python counters incremented in ``forward``.
+
+    NIR cannot distinguish SpikingJelly's soft reset from hard reset, so neurons with ``v_reset=None`` are rejected.
+    Grouped convolutions are unsupported. When NIR infers a different Conv2d output shape from PyTorch,
+    export stops before writing the file. For rectangular kernels, use a version with
+    `the upstream shape fix <https://github.com/neuromorphs/NIR/pull/201>`_ on both ends and re-export the model.
+
+    Use a separate instance for each stateful layer. Flatten only feature axes.
+    Each graph must have a single input and a single output with one incoming edge.
+    Export rejects additional arguments used in computation and constant tensors used as graph inputs.
+    An addition needs two distinct, unscaled
+    tensor sources and a downstream layer to sum the incoming edges. Export skips
+    ``nn.Identity`` and evaluation-mode ``nn.Dropout``, ``nn.Dropout1d``, ``nn.Dropout2d`` and ``nn.Dropout3d``.
+
+Scaling, pooling and delays
+---------------------------
+
+Export expands scalar ``VoltageScaler`` and per-channel ``ChannelVoltageScaler``
+coefficients to the example feature shape as ``nir.Scale``. The channel axis cannot
+be the batch axis. Import multiplies features elementwise, including negative and
+zero factors. The original model, in-memory graph and imported model own independent weights.
+
+Use ``layer.AvgPool2d(2, divisor_override=1)`` to exchange a sum over each window as
+``nir.SumPool2d``. Ordinary average pooling uses ``nir.AvgPool2d``. Both require
+``ceil_mode=False``. Padded averages must include padding in the divisor.
+``AdaptiveAvgPool2d`` exports fixed windows when each spatial output size is positive,
+does not exceed its input size, and dividing input by output leaves a remainder of
+zero or one. For example, pooling ``9 × 10`` to ``2 × 3`` uses a ``5 × 4`` window and
+``4 × 3`` stride. Re-export for a new spatial size.
+
+SpikingJelly keeps ``dt`` and neuron time constants in seconds. Following the
+`NIR Delay definition <https://neuroir.org/docs/primitives/>`_, the delay field is
+in milliseconds. At ``dt=0.00025``, two steps correspond to ``0.5`` ms.
+Import requires a uniform, non-negative, finite delay of a whole number of steps.
+The graph stores the duration. The queue starts empty and missing inputs produce zeros.
+Each D-step delay holds references to up to D single-step inputs across calls. Before running
+an external model, check the delay depth, batch size, feature shape and dtype against
+your memory budget. Tensor views can also keep a whole input chunk's storage alive.
+NIRTorch already reads the previous step's output on feedback edges. Import rejects
+delay nodes on a feedback loop to avoid introducing an extra step.
+
+Modifying a queued tensor or a view of its storage in place changes future outputs.
+The example passes a copy so the buffer can be cleared immediately and the original
+pulse still arrives two steps later.
+
+.. code-block:: python
+
+    import torch
+    from spikingjelly.activation_based import layer, nir_exchange
+
+    buffer = torch.ones(1, 2)
+    node = nir_exchange.export_to_nir(layer.Delay(2), buffer, dt=0.00025)
+    model = nir_exchange.import_from_nir(node, dt=0.00025)
+    y0, state = model(buffer.clone())
+    buffer.zero_()
+    y1, state = model(buffer, state)
+    y2, state = model(buffer, state)
+    assert torch.equal(y0, buffer) and torch.equal(y1, buffer)
+    assert torch.equal(y2, torch.ones_like(buffer))
+    assert torch.equal(model(buffer, None)[0], buffer)
+
+A single mapped layer returns its NIR node directly. A saved file always contains a
+graph with input and output nodes. Pass the returned state between calls, including
+when splitting a multi-step sequence into chunks.
 
 From NIR to SpikingJelly
 ==========================
 
-The function :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.from_nir.import_from_nir>` converts an existing NIR graph into a SpikingJelly model. Using the NIR graph generated in the previous section as an example
+The function :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.from_nir.import_from_nir>` converts an existing NIR graph into a SpikingJelly model. Load the file you just exported:
 
 .. code:: python
+
+    import torch
+    from spikingjelly.activation_based import nir_exchange
 
     gm = nir_exchange.import_from_nir(graph="./example.nir", dt=1e-4)
     x = torch.rand(9, 3, 32, 32) # [B, C, H, W]
@@ -145,9 +221,9 @@ The function :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.
     # Continue from the returned state.
     y, state = gm(x, state)
 
-Here, the arguments of :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.from_nir.import_from_nir>` means:
+The output shape is ``[9, 10]``, with 10 output neurons per image. The arguments of :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.from_nir.import_from_nir>` mean:
 
-* ``graph``: A ``NIRGraph`` object or a string/``Path`` pointing to an HDF5 NIR file.
+* ``graph`` accepts an NIR graph, a single supported node with a known input shape, or the path to an HDF5 NIR graph.
 * ``dt``: The simulation time step of the NIR graph. This parameter should be consistent with the ``dt`` argument of :func:`export_to_nir <spikingjelly.activation_based.nir_exchange.to_nir.export_to_nir>`.
 
 The returned ``torch.fx.GraphModule`` uses explicit state. Calling it with ``state=None`` always starts from the initial neuron and graph state. A step-by-step loop must pass the returned state into the next call; otherwise every step restarts from the initial state. :func:`functional.reset_net <spikingjelly.activation_based.functional.reset_net>` does not reset a previously returned state; pass ``state=None`` to restart. Recurrent NIR graphs must use single-step mode and advance one time step per call.
@@ -157,7 +233,9 @@ Currently, :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.fr
 * ``nir.Linear``, ``nir.Affine``
 * ``nir.Conv1d``
 * ``nir.Conv2d``
-* ``nir.AvgPool2d``
+* ``nir.AvgPool2d``, ``nir.SumPool2d``
+* ``nir.Scale``
+* ``nir.Delay``
 * ``nir.Flatten``
 * ``nir.IF``
 * ``nir.LIF``
@@ -165,9 +243,12 @@ Currently, :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.fr
 
 .. note::
 
-    :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.from_nir.import_from_nir>` also provides the ``dtype``, ``device``, and ``step_mode`` arguments, which control the data type, device, and step mode of the returned SpikingJelly model. For example, a multi-step SpikingJelly model can be obtained as follows.
+    :func:`import_from_nir <spikingjelly.activation_based.nir_exchange.from_nir.import_from_nir>` also provides the ``dtype``, ``device``, and ``step_mode`` arguments, which control the data type, device, and step mode of the returned SpikingJelly model. The defaults are ``torch.float32``, ``"cpu"``, and ``"s"``, respectively. Import in multi-step mode as follows to obtain output shaped ``[7, 9, 10]``:
 
     .. code:: python
+
+        import torch
+        from spikingjelly.activation_based import nir_exchange
 
         gm = nir_exchange.import_from_nir(
             "./example.nir", dt=1e-4, step_mode="m"

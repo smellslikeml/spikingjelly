@@ -1,4 +1,4 @@
-import math
+import random
 from abc import abstractmethod
 
 import torch
@@ -30,8 +30,8 @@ class StatelessEncoder(nn.Module, base.StepModule):
 
         * **中文**
 
-        无状态编码器的基类。
-        无状态编码器 ``encoder = StatelessEncoder()``，直接调用 ``encoder(x)`` 即可将 ``x`` 编码为 ``spike`` 。
+        无状态编码器的基类。请使用具体子类，如 :class:`PoissonEncoder`。
+        每次调用 ``encoder(x)`` 都会对当前输入 ``x`` 进行编码。
 
         :param step_mode: 步进模式，可以为 ``'s'`` (单步) 或 ``'m'`` (多步)
         :type step_mode: str
@@ -42,9 +42,8 @@ class StatelessEncoder(nn.Module, base.StepModule):
 
         * **English**
 
-        The base class of stateless encoder.
-        The stateless encoder ``encoder = StatelessEncoder()`` can encode ``x`` to
-        ``spike`` by ``encoder(x)``.
+        Base class for stateless encoders. Use a concrete subclass such as
+        :class:`PoissonEncoder`. Each call to ``encoder(x)`` encodes the current input.
 
         :param step_mode: the step mode, which can be ``'s'`` (single-step) or ``'m'`` (multi-step)
         :type step_mode: str
@@ -76,7 +75,7 @@ class StatelessEncoder(nn.Module, base.StepModule):
 
         * **English**
 
-        Encode function that converts input ``x`` to spike ``spike`` .
+        Encode the input ``x`` as spikes.
 
         :param x: input data
         :type x: torch.Tensor
@@ -97,14 +96,14 @@ class StatefulEncoder(base.MemoryModule):
 
         * **中文**
 
-        有状态编码器的基类。
-        有状态编码器 ``encoder = StatefulEncoder(T)`` ，编码器会在首次调用 ``encoder(x)`` 时对 ``x`` 进行编码。
-        在第 ``t`` 次调用 ``encoder(x)`` 时会输出 ``spike[t % T]`` 。
+        有状态编码器的基类。在单步模式下，具体子类首次调用时将 ``x`` 编码为
+        脉冲序列 ``spike``。从 ``t = 0`` 开始，第 ``t`` 次调用返回 ``spike[t % T]``。
+        调用 ``reset()`` 清空序列和计数器，下次调用时重新编码。
 
-        :param T: 编码周期。通常情况下，与SNN的仿真周期（总步长一致）
+        :param T: 编码周期，单位为时间步，须为正整数
         :type T: int
 
-        :param step_mode: 步进模式，可以为 `'s'` (单步) 或 `'m'` (多步)
+        :param step_mode: 步进模式，``'s'`` 表示单步（默认），``'m'`` 表示多步
         :type step_mode: str
 
         ----
@@ -113,15 +112,15 @@ class StatefulEncoder(base.MemoryModule):
 
         * **English**
 
-        The base class of stateful encoder.
-        The stateful encoder ``encoder = StatefulEncoder(T)`` will encode ``x`` to
-        ``spike`` at the first time of calling ``encoder(x)``.
-        It will output ``spike[t % T]``  at the ``t`` -th calling
+        Base class for stateful encoders. In single-step mode, a concrete subclass
+        encodes ``x`` as a spike sequence ``spike`` on the first call. Call ``t`` returns
+        ``spike[t % T]``, starting at ``t = 0``. Calling ``reset()`` clears the sequence
+        and counter so the next call encodes a new input.
 
-        :param T: the encoding period. It is usually same with the total simulation time-steps of SNN
+        :param T: Encoding period in time steps. Must be a positive integer.
         :type T: int
 
-        :param step_mode: the step mode, which can be `'s'` (single-step) or `'m'` (multi-step)
+        :param step_mode: ``'s'`` for single-step (default) or ``'m'`` for multi-step.
         :type step_mode: str
 
         ----
@@ -130,10 +129,15 @@ class StatefulEncoder(base.MemoryModule):
 
         .. code-block:: python
 
-            encoder = StatefulEncoder(T)
-            s_list = []
-            for t in range(T):
-                s_list.append(encoder(x))  # s_list[t] == spike[t]
+            import torch
+            from spikingjelly.activation_based.encoding import PeriodicEncoder
+
+            spike = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+            encoder = PeriodicEncoder(spike)
+            for t in range(3):
+                torch.testing.assert_close(encoder(spike), spike[t % 2])
+            encoder.reset()
+            torch.testing.assert_close(encoder(spike), spike[0])
         """
         super().__init__()
         self.step_mode = step_mode
@@ -319,7 +323,9 @@ class PeriodicEncoder(StatefulEncoder):
 
 
 class LatencyEncoder(StatefulEncoder):
-    def __init__(self, T: int, enc_function="linear", step_mode="s"):
+    def __init__(
+        self, T: int, enc_function: str = "linear", step_mode: str = "s"
+    ) -> None:
         r"""
         **API Language** - :ref:`中文 <LatencyEncoder.__init__-cn>` | :ref:`English <LatencyEncoder.__init__-en>`
 
@@ -339,7 +345,7 @@ class LatencyEncoder(StatefulEncoder):
             .. math::
                 t_f(x) = (T - 1) - \text{ln}(\alpha * x + 1)
 
-        其中 :math:`\alpha` 满足 :math:`t_f(1) = T - 1`
+        其中 :math:`\alpha = \mathrm{exp}(T - 1) - 1`。计算使用等价的对数域形式，避免大编码周期或低精度输入导致指数溢出。
 
         .. warning::
 
@@ -375,7 +381,9 @@ class LatencyEncoder(StatefulEncoder):
             .. math::
                 t_f(x) = (T - 1) - \text{ln}(\alpha * x + 1)
 
-        where :math:`\alpha` satisfies :math:`t_f(1) = T - 1`
+        where :math:`\alpha = \mathrm{exp}(T - 1) - 1`. Computation uses an
+        equivalent log-domain form to avoid exponential overflow for long periods
+        or low-precision inputs.
 
         .. admonition:: Warning
             :class: warning
@@ -410,9 +418,7 @@ class LatencyEncoder(StatefulEncoder):
                 print(encoder(x))
         """
         super().__init__(T, step_mode)
-        if enc_function == "log":
-            self.alpha = math.exp(T - 1.0) - 1.0
-        elif enc_function != "linear":
+        if enc_function not in ("linear", "log"):
             raise NotImplementedError
 
         self.enc_function = enc_function
@@ -427,10 +433,13 @@ class LatencyEncoder(StatefulEncoder):
 
         * **中文**
 
-        单步编码函数。根据输入的 ``x`` 计算脉冲发放时刻 :math:`t_f`，并生成对应的 one-hot 脉冲张量。
+        根据输入 ``x`` 计算脉冲发放时刻 :math:`t_f`，并舍入到最近的整数，恰好居中时取偶数。
+        对 FP16 和 BF16 输入，使用 FP32 计算发放时刻。
 
-        :param x: 输入数据，取值范围应为 ``[0, 1]``
+        :param x: 取值范围为 ``[0, 1]`` 的输入张量
         :type x: torch.Tensor
+        :return: 形状为 ``[T, *x.shape]`` 的 one-hot 脉冲张量，数据类型和设备与 ``x`` 相同
+        :rtype: torch.Tensor
 
         ----
 
@@ -438,16 +447,31 @@ class LatencyEncoder(StatefulEncoder):
 
         * **English**
 
-        Single-step encoding function. Computes the firing time :math:`t_f` from input ``x`` and
-        generates the corresponding one-hot spike tensor.
+        Compute the firing time :math:`t_f` from ``x`` and round to the nearest
+        integer, breaking ties to even. For FP16 and BF16 inputs, compute
+        firing times in FP32.
 
-        :param x: input data, which should be in the range ``[0, 1]``
+        :param x: input tensor with values in ``[0, 1]``
         :type x: torch.Tensor
+        :return: one-hot spike tensor of shape ``[T, *x.shape]`` with the same
+            dtype and device as ``x``
+        :rtype: torch.Tensor
         """
         if self.enc_function == "log":
-            t_f = (self.T - 1.0 - torch.log(self.alpha * x + 1.0)).round().long()
+            # t_f = -log(x + (1 - x) * exp(-(T - 1))). Work in log
+            # space so neither exp(T - 1) nor its product with x can overflow.
+            values = (
+                x.float()
+                if x.dtype in (torch.float16, torch.bfloat16)
+                or not x.is_floating_point()
+                else x
+            )
+            t_f = -torch.logaddexp(values.log(), torch.log1p(-values) - (self.T - 1))
+            t_f = t_f.round().long()
         else:
-            t_f = ((self.T - 1.0) * (1.0 - x)).round().long()
+            # In FP16 or BF16 even the last valid index T - 1 can round up to T.
+            values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+            t_f = ((self.T - 1.0) * (1.0 - values)).round().long()
 
         spike = F.one_hot(t_f, num_classes=self.T).to(x)
         # [*, T] -> [T, *]
@@ -494,7 +518,7 @@ class PoissonEncoder(StatelessEncoder):
         """
         super().__init__(step_mode)
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         r"""
         **API Language** - :ref:`中文 <PoissonEncoder.forward-cn>` | :ref:`English <PoissonEncoder.forward-en>`
 
@@ -504,11 +528,11 @@ class PoissonEncoder(StatelessEncoder):
 
         * **中文**
 
-        前向传播。根据输入 ``x`` 中的概率值生成泊松脉冲序列。每个元素以概率 ``x`` 独立地发放脉冲。
+        前向传播。根据输入 ``x`` 中的概率值生成泊松脉冲序列。每个元素以概率 ``x`` 独立地发放脉冲。概率为零时不会发放脉冲，为一时始终发放脉冲。
 
-        :param x: 输入数据，取值范围应为 ``[0, 1]``，表示脉冲发放概率
+        :param x: 任意形状的浮点张量，取值范围应为 ``[0, 1]``，表示脉冲发放概率
         :type x: torch.Tensor
-        :return: 脉冲张量，形状与 ``x`` 相同
+        :return: 脉冲张量，形状、dtype 和 device 与 ``x`` 相同
         :rtype: torch.Tensor
 
         ----
@@ -519,13 +543,14 @@ class PoissonEncoder(StatelessEncoder):
 
         Forward pass. Generates Poisson spike trains based on the probability values in ``x``.
         Each element independently fires a spike with probability ``x``.
+        Zero probabilities never fire, and unit probabilities always fire.
 
-        :param x: input data in the range ``[0, 1]``, representing firing probabilities
+        :param x: floating-point tensor of any shape in ``[0, 1]``, representing firing probabilities
         :type x: torch.Tensor
-        :return: spike tensor with the same shape as ``x``
+        :return: spike tensor with the same shape, dtype, and device as ``x``
         :rtype: torch.Tensor
         """
-        out_spike = torch.rand_like(x).le(x).to(x)
+        out_spike = torch.rand_like(x).lt(x).to(x)
         return out_spike
 
 
@@ -623,8 +648,10 @@ class WeightedPhaseEncoder(StatefulEncoder):
 
         单步编码函数。将输入 ``x`` 按照二进制加权相位编码方式展开为脉冲序列。
 
-        :param x: 输入数据，取值范围应为 ``[0, 1 - 2^{-T}]``
+        :param x: 浮点输入数据，取值范围应为 ``[0, 1 - 2^{-T}]``；不会被原地修改。
         :type x: torch.Tensor
+        :return: 形状为 ``[T, *x.shape]`` 的脉冲序列，与 ``x`` 的数据类型和设备相同。
+        :rtype: torch.Tensor
         :raises AssertionError: 当 ``x`` 不在 ``[0, 1 - 2^{-T}]`` 范围内时
 
         ----
@@ -636,15 +663,16 @@ class WeightedPhaseEncoder(StatefulEncoder):
         Single-step encoding function. Encodes the input ``x`` into spike trains using the
         weighted phase encoding scheme based on binary decomposition.
 
-        :param x: input data, which should be in the range ``[0, 1 - 2^{-T}]``
+        :param x: Floating-point input in ``[0, 1 - 2^{-T}]``; not modified in place.
         :type x: torch.Tensor
+        :return: Spike sequence with shape ``[T, *x.shape]``, preserving the dtype
+            and device of ``x``.
+        :rtype: torch.Tensor
         :raises AssertionError: if ``x`` is not in the range ``[0, 1 - 2^{-T}]``
         """
         assert (x >= 0).all() and (x <= 1 - 2 ** (-self.T)).all()
         inputs = x.clone()
-        spike = torch.empty(
-            (self.T,) + x.shape, device=x.device
-        )  # Encoding to [T, batch_size, *]
+        spike = torch.empty((self.T,) + x.shape, device=x.device, dtype=x.dtype)
         w = 0.5
         for i in range(self.T):
             spike[i] = inputs >= w
@@ -721,7 +749,6 @@ class PopSpikeEncoderDeterministic(nn.Module):
         )
 
         functional.set_step_mode(self, step_mode="m")
-        functional.set_backend(self, backend="torch")
 
     def forward(self, obs):
         r"""
@@ -949,3 +976,167 @@ class PopEncoder(nn.Module):
         """
         pop_act = _population_activity(obs, self.obs_dim, self.mean, self.std)
         return pop_act.unsqueeze(0).repeat(self.spike_ts, 1, 1)
+
+
+_I2E_SELECTABLE_DIRECTIONS: tuple[tuple[tuple[int, int], ...], ...] = (
+    ((5, 6), (1, 2), (2, 3), (4, 5), (7, 8), (8, 9)),
+    ((5, 2), (4, 1), (6, 3), (7, 4), (8, 5), (9, 6)),
+    ((5, 3), (4, 2), (7, 5), (8, 6)),
+    ((5, 1), (6, 2), (8, 4), (9, 5)),
+    ((9, 4), (6, 1)),
+    ((4, 3), (7, 6)),
+    ((3, 8), (2, 7)),
+    ((8, 1), (9, 2)),
+)
+
+
+class I2EEncoder(nn.Module):
+    def __init__(
+        self,
+        padding_mode: str = "replicate",
+        ratio: float = 0.12,
+        shuffle: tuple[int, ...] = (4, 5, 6, 7, 0, 1, 2, 3),
+    ) -> None:
+        r"""
+        **API Language** - :ref:`中文 <I2EEncoder.__init__-cn>` | :ref:`English <I2EEncoder.__init__-en>`
+
+        ----
+
+        .. _I2EEncoder.__init__-cn:
+
+        * **中文**
+
+        初始化 I2EEncoder，将图像转换为八个方向的正、负脉冲响应。
+        具体方法详见论文：https://arxiv.org/abs/2511.08065。
+
+        :param padding_mode: ``torch.nn.functional.pad`` 使用的边界填充模式，默认 ``"replicate"``。
+        :type padding_mode: str
+        :param ratio: 相对于输入图像强度范围的脉冲阈值比例，必须为非负数。
+        :type ratio: float
+        :param shuffle: 八个方向输出的重排索引，必须是 ``0`` 到 ``7`` 的一个排列。
+        :type shuffle: tuple[int, ...]
+        :raises ValueError: 当 ``ratio`` 为负数或 ``shuffle`` 不是 ``0`` 到 ``7`` 的排列时。
+
+        ----
+
+        .. _I2EEncoder.__init__-en:
+
+        * **English**
+
+        Initializes I2EEncoder and converts an image into positive and negative responses for eight directions.
+        See the paper for details: https://arxiv.org/abs/2511.08065.
+
+        :param padding_mode: boundary padding mode used by ``torch.nn.functional.pad``; defaults to ``"replicate"``.
+        :type padding_mode: str
+        :param ratio: non-negative fraction of the input image's intensity range used as the spike threshold.
+        :type ratio: float
+        :param shuffle: permutation of the eight direction outputs, containing every integer from ``0`` to ``7``.
+        :type shuffle: tuple[int, ...]
+        :raises ValueError: if ``ratio`` is negative or ``shuffle`` is not a permutation of ``0`` through ``7``.
+        """
+        super().__init__()
+        if ratio < 0:
+            raise ValueError("ratio must be non-negative")
+        if len(shuffle) != 8 or sorted(shuffle) != list(range(8)):
+            raise ValueError("shuffle must be a permutation of 0 through 7")
+
+        self.padding_mode = padding_mode
+        self.ratio = ratio
+        self.register_buffer(
+            "shuffle", torch.as_tensor(shuffle, dtype=torch.long), persistent=False
+        )
+        self.register_buffer("weight", torch.zeros((8, 1, 3, 3)), persistent=False)
+
+    def set_weight(self) -> None:
+        r"""
+        **API Language** - :ref:`中文 <I2EEncoder.set_weight-cn>` | :ref:`English <I2EEncoder.set_weight-en>`
+
+        ----
+
+        .. _I2EEncoder.set_weight-cn:
+
+        * **中文**
+
+        根据当前模式生成方向差分卷积核，并按照 ``shuffle`` 重排输出方向。
+        训练模式下每次调用都用 Python ``random`` 为每个方向随机选取一个等价方向对；
+        评估模式始终使用每个方向的第一个方向对。随机选取由 ``random.seed`` 控制，
+        ``torch.manual_seed`` 不影响它。
+
+        ----
+
+        .. _I2EEncoder.set_weight-en:
+
+        * **English**
+
+        Generates directional difference kernels for the current mode and reorders them according to ``shuffle``.
+        In training mode, every call randomly picks one equivalent direction pair per direction with
+        Python's ``random`` module; evaluation mode always uses the first pair of each direction.
+        The random choice is controlled by ``random.seed`` and is not affected by ``torch.manual_seed``.
+        """
+        selected_directions = [
+            random.choice(directions) if self.training else directions[0]
+            for directions in _I2E_SELECTABLE_DIRECTIONS
+        ]
+
+        with torch.no_grad():
+            self.weight.zero_()
+            for index, directions in enumerate(selected_directions):
+                x0, y0 = divmod(directions[0] - 1, 3)
+                x1, y1 = divmod(directions[1] - 1, 3)
+                self.weight[index, 0, x0, y0] = -1
+                self.weight[index, 0, x1, y1] = 1
+            shuffled_weight = self.weight.index_select(0, self.shuffle)
+            self.weight.copy_(shuffled_weight)
+
+    def forward(self, img: torch.Tensor) -> torch.Tensor:
+        r"""
+        **API Language** - :ref:`中文 <I2EEncoder.forward-cn>` | :ref:`English <I2EEncoder.forward-en>`
+
+        ----
+
+        .. _I2EEncoder.forward-cn:
+
+        * **中文**
+
+        将输入图像编码为 I2E 脉冲。输入形状为 ``[B, C, H, W]``，输出形状为 ``[8, B, 2, H, W]``，
+        其中第 2 维分别表示正、负响应。阈值为 ``ratio`` 乘以输入图像（填充前）的强度范围；
+        方向响应不小于阈值且非零时才发放脉冲。
+
+        :param img: 四维浮点图像张量，形状为 ``[B, C, H, W]``，通常 ``C=3``。
+        :type img: torch.Tensor
+        :return: 与输入位于同一设备、dtype 与输入相同的浮点脉冲张量。
+        :rtype: torch.Tensor
+
+        ----
+
+        .. _I2EEncoder.forward-en:
+
+        * **English**
+
+        Encodes an image into I2E spikes. The input has shape ``[B, C, H, W]`` and the output has shape
+        ``[8, B, 2, H, W]``; dimension 2 contains positive and negative responses. The threshold is
+        ``ratio`` times the intensity range of the input image before padding; a directional response
+        spikes when its magnitude reaches the threshold and is not zero.
+
+        :param img: four-dimensional floating-point image tensor with shape ``[B, C, H, W]``, usually with ``C=3``.
+        :type img: torch.Tensor
+        :return: floating-point spike tensor on the input device with the dtype of the input.
+        :rtype: torch.Tensor
+        """
+        self.set_weight()
+        img_v = torch.amax(img, dim=1, keepdim=True)  # [B, 1, H, W]
+        img_range = (
+            torch.amax(img_v, dim=(2, 3), keepdim=True)
+            - torch.amin(img_v, dim=(2, 3), keepdim=True)
+        ).unsqueeze(0)  # [1, B, 1, 1, 1]
+        img_v = F.pad(img_v, (1, 1, 1, 1), mode=self.padding_mode)  # [B, 1, H+2, W+2]
+        all_img_v = F.conv2d(
+            img_v, self.weight.to(device=img_v.device, dtype=img_v.dtype)
+        ).permute(1, 0, 2, 3)  # [8, B, H, W]
+
+        pos_v = all_img_v.clamp_min(0)
+        neg_v = (-all_img_v).clamp_min(0)
+        out = torch.stack((pos_v, neg_v), dim=2)  # [8, B, 2, H, W]
+        out = out.ge(img_range * self.ratio) & out.gt(0)
+        out = out.to(dtype=img.dtype)
+        return out.detach()

@@ -18,12 +18,11 @@ class QIFNode(BaseNode):
         v_threshold: float = 1.0,
         v_rest: float = 0.0,
         v_reset: Optional[float] = -0.1,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
-    ):
+    ) -> None:
         """
         **API Language** - :ref:`中文 <QIFNode.__init__-cn>` | :ref:`English <QIFNode.__init__-en>`
 
@@ -61,8 +60,9 @@ class QIFNode(BaseNode):
             若为 ``None``，则放电后膜电位减去 ``v_threshold``
         :type v_reset: Optional[float]
 
-        :param surrogate_function: 反向传播中用于近似阶跃函数梯度的替代函数
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: 是否在反向传播时将 reset 过程从计算图中分离
         :type detach_reset: bool
@@ -70,12 +70,8 @@ class QIFNode(BaseNode):
         :param step_mode: 步进模式，可选 ``'s'`` （单步）或 ``'m'`` （多步）
         :type step_mode: str
 
-        :param backend: 计算后端。不同 ``step_mode`` 支持的后端可能不同，可通过 ``self.supported_backends`` 查看。
-            在支持的情况下，``'cupy'`` 或 ``'triton'`` 后端通常具有最高的执行效率
-        :type backend: str
-
-        :param store_v_seq: 当 ``step_mode = 'm'`` 且输入形状为 ``[T, N, *]`` 时，是否保存所有时间步的膜电位序列 ``self.v_seq``（形状为 ``[T, N, *]``）。
-            若为 ``False``，仅保留最后一个时间步的膜电位 ``self.v``（形状为 ``[N, *]``），以降低内存开销。
+        :param store_v_seq: 当 ``step_mode = 'm'`` 且输入形状为 ``[T, N, *]`` 时，是否保存所有时间步的膜电位序列 ``self.v_seq`` （形状为 ``[T, N, *]``）。
+            若为 ``False``，仅保留最后一个时间步的膜电位 ``self.v`` （形状为 ``[N, *]``），以降低内存开销。
             当 ``step_mode = 's'`` 时，每个时间步结束后的膜电位会被追加到 ``self.v_seq``，直到调用 ``reset()``；
             每一步都会复制整个序列，因此该选项主要用于监控和调试
         :type store_v_seq: bool
@@ -114,20 +110,15 @@ class QIFNode(BaseNode):
             will be reset to ``v_reset`` after firing; otherwise, ``v_threshold`` will be subtracted
         :type v_reset: Optional[float]
 
-        :param surrogate_function: surrogate function used to approximate the gradient
-            of the Heaviside step function during backpropagation
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: whether to detach the reset operation from the computation graph
         :type detach_reset: bool
 
         :param step_mode: step mode, either ``'s'`` (single-step) or ``'m'`` (multi-step)
         :type step_mode: str
-
-        :param backend: backend for this neuron. Different ``step_mode`` may support different backends.
-            Supported backends can be queried via ``self.supported_backends``.
-            If available, ``'cupy'`` or ``'triton'`` usually provides the fastest execution
-        :type backend: str
 
         :param store_v_seq: when ``step_mode = 'm'`` and input shape is ``[T, N, *]``,
             whether to store the membrane potential at all time steps in ``self.v_seq``.
@@ -149,8 +140,7 @@ class QIFNode(BaseNode):
             surrogate_function,
             detach_reset,
             step_mode,
-            backend,
-            store_v_seq,
+            store_v_seq=store_v_seq,
         )
         self.tau = tau
         self.v_c = v_c
@@ -185,53 +175,11 @@ class QIFNode(BaseNode):
         )
         return (spike,), (v, *states[1:])
 
-    @property
-    def supported_backends(self):
-        if self.step_mode == "s":
-            return ("torch",)
-        elif self.step_mode == "m":
-            return ("torch", "cupy")
-        else:
-            raise ValueError(self.step_mode)
-
-    def multi_step_functional_forward(
-        self,
-        inputs: tuple[torch.Tensor, ...],
-        states: tuple[object, ...],
-        **kwargs: object,
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        if self.backend == "torch":
-            return super().multi_step_functional_forward(inputs, states, **kwargs)
-        elif self.backend == "cupy":
-            x_seq = inputs[0]
-            v = states[0]
-            spike_seq, v, _ = functional.qif_multi_step_cupy(
-                x_seq,
-                v,
-                self.tau,
-                self.v_threshold,
-                self.v_reset,
-                self.v_rest,
-                self.v_c,
-                self.a0,
-                self.detach_reset,
-                self.surrogate_function,
-                False,
-            )
-            return (spike_seq,), (v,)
-        else:
-            raise ValueError(self.backend)
-
-    def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
-        if not self.store_v_seq or self.backend != "cupy":
-            return super().multi_step_forward(x_seq, *args, **kwargs)
-
-        states = self.materialize_states(
-            (x_seq, *args), tuple(self._memories.values()), "m"
-        )
-        spike_seq, self.v, self.v_seq = functional.qif_multi_step_cupy(
-            x_seq,
-            states[0],
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
+        v = states[0]
+        spikes, v, trace = functional.qif_multi_step(
+            inputs[0],
+            v,
             self.tau,
             self.v_threshold,
             self.v_reset,
@@ -240,9 +188,9 @@ class QIFNode(BaseNode):
             self.a0,
             self.detach_reset,
             self.surrogate_function,
-            True,
+            store_v_seq,
         )
-        return spike_seq
+        return (spikes,), (v, *states[1:]), trace
 
 
 class EIFNode(BaseNode):
@@ -254,12 +202,11 @@ class EIFNode(BaseNode):
         v_threshold: float = 1.0,
         v_rest: float = 0.0,
         v_reset: Optional[float] = -0.1,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
-    ):
+    ) -> None:
         """
         **API Language** - :ref:`中文 <EIFNode.__init__-cn>` | :ref:`English <EIFNode.__init__-en>`
 
@@ -298,8 +245,9 @@ class EIFNode(BaseNode):
         :param v_rest: 静息电位
         :type v_rest: float
 
-        :param surrogate_function: 反向传播中用于近似阶跃函数梯度的替代函数
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: 是否在反向传播时将 reset 过程从计算图中分离
         :type detach_reset: bool
@@ -307,12 +255,8 @@ class EIFNode(BaseNode):
         :param step_mode: 步进模式，可选 ``'s'`` （单步）或 ``'m'`` （多步）
         :type step_mode: str
 
-        :param backend: 计算后端。不同 ``step_mode`` 支持的后端可能不同，可通过 ``self.supported_backends`` 查看。
-            在支持的情况下，``'cupy'`` 或 ``'triton'`` 后端通常具有最高的执行效率
-        :type backend: str
-
-        :param store_v_seq: 当 ``step_mode = 'm'`` 且输入形状为 ``[T, N, *]`` 时，是否保存所有时间步的膜电位序列 ``self.v_seq``（形状为 ``[T, N, *]``）。
-            若为 ``False``，仅保留最后一个时间步的膜电位 ``self.v``（形状为 ``[N, *]``），以降低内存开销。
+        :param store_v_seq: 当 ``step_mode = 'm'`` 且输入形状为 ``[T, N, *]`` 时，是否保存所有时间步的膜电位序列 ``self.v_seq`` （形状为 ``[T, N, *]``）。
+            若为 ``False``，仅保留最后一个时间步的膜电位 ``self.v`` （形状为 ``[N, *]``），以降低内存开销。
             当 ``step_mode = 's'`` 时，每个时间步结束后的膜电位会被追加到 ``self.v_seq``，直到调用 ``reset()``；
             每一步都会复制整个序列，因此该选项主要用于监控和调试
         :type store_v_seq: bool
@@ -352,20 +296,15 @@ class EIFNode(BaseNode):
         :param v_rest: resting potential
         :type v_rest: float
 
-        :param surrogate_function: surrogate function used to approximate the gradient
-            of the Heaviside step function during backpropagation
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: whether to detach the reset operation from the computation graph
         :type detach_reset: bool
 
         :param step_mode: step mode, either ``'s'`` (single-step) or ``'m'`` (multi-step)
         :type step_mode: str
-
-        :param backend: backend for this neuron. Different ``step_mode`` may support different backends.
-            Supported backends can be queried via ``self.supported_backends``.
-            If available, ``'cupy'`` or ``'triton'`` usually provides the fastest execution
-        :type backend: str
 
         :param store_v_seq: when ``step_mode = 'm'`` and input shape is ``[T, N, *]``,
             whether to store the membrane potential at all time steps in ``self.v_seq``.
@@ -387,8 +326,7 @@ class EIFNode(BaseNode):
             surrogate_function,
             detach_reset,
             step_mode,
-            backend,
-            store_v_seq,
+            store_v_seq=store_v_seq,
         )
         self.tau = tau
         self.delta_T = delta_T
@@ -423,53 +361,11 @@ class EIFNode(BaseNode):
         )
         return (spike,), (v, *states[1:])
 
-    @property
-    def supported_backends(self):
-        if self.step_mode == "s":
-            return ("torch",)
-        elif self.step_mode == "m":
-            return ("torch", "cupy")
-        else:
-            raise ValueError(self.step_mode)
-
-    def multi_step_functional_forward(
-        self,
-        inputs: tuple[torch.Tensor, ...],
-        states: tuple[object, ...],
-        **kwargs: object,
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        if self.backend == "torch":
-            return super().multi_step_functional_forward(inputs, states, **kwargs)
-        elif self.backend == "cupy":
-            x_seq = inputs[0]
-            v = states[0]
-            spike_seq, v, _ = functional.eif_multi_step_cupy(
-                x_seq,
-                v,
-                self.tau,
-                self.v_threshold,
-                self.v_reset,
-                self.v_rest,
-                self.theta_rh,
-                self.delta_T,
-                self.detach_reset,
-                self.surrogate_function,
-                False,
-            )
-            return (spike_seq,), (v,)
-        else:
-            raise ValueError(self.backend)
-
-    def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
-        if not self.store_v_seq or self.backend != "cupy":
-            return super().multi_step_forward(x_seq, *args, **kwargs)
-
-        states = self.materialize_states(
-            (x_seq, *args), tuple(self._memories.values()), "m"
-        )
-        spike_seq, self.v, self.v_seq = functional.eif_multi_step_cupy(
-            x_seq,
-            states[0],
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
+        v = states[0]
+        spikes, v, trace = functional.eif_multi_step(
+            inputs[0],
+            v,
             self.tau,
             self.v_threshold,
             self.v_reset,
@@ -478,6 +374,6 @@ class EIFNode(BaseNode):
             self.delta_T,
             self.detach_reset,
             self.surrogate_function,
-            True,
+            store_v_seq,
         )
-        return spike_seq
+        return (spikes,), (v, *states[1:]), trace

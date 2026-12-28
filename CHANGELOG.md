@@ -1,1360 +1,883 @@
 # 变更日志 | Changelog
 
-All notable changes to SpikingJelly are documented in this file.
-
-SpikingJelly starts maintaining this standard changelog from `2.0.0.dev0`.
-For older releases, see the historical fatal-bug record in
-[bugs.md](https://github.com/fangwei123456/spikingjelly/blob/master/bugs.md)
-and the archived documentation linked from the project README.
+Changes since `2.0.0.dev0`. For older releases, see
+[bugs.md](https://github.com/fangwei123456/spikingjelly/blob/master/bugs.md) and the
+[legacy documentation](https://spikingjelly.readthedocs.io/zh_CN/0.0.0.0.14/).
 
 ## Unreleased
 
+### Changes
+
+#### Installation
+
+- Removed the root `requirements.txt`. Run `uv pip install -e .` from the repository root to install the dependencies declared in `pyproject.toml`.
+
+#### spikingjelly.activation_based.base
+
+- `MemoryModule.functional_forward` now takes the entire nested state tuple. Replace local-only tuples with `tuple(base.extract_memories(module))` after resetting the network.
+- State enumeration and replay reject multiple paths to one stateful instance. Use distinct modules and share their parameters instead.
+- `MultiStepModule` defaults to `"m"` and rejects `"s"`. If both modes are needed, wrap the original single-step layers in `StepModeContainer`.
+- `functional.set_step_mode` skips the children of containers that schedule them internally.
+- `to_functional_forward` follows PyTorch module calls, including hooks and overrides. Use a custom `forward` to unpack multiple arguments between sequential layers.
+- `MemoryModule` rejects ordinary container memories. Register independent states separately or store a tensor history in `base.TensorQueue`.
+- Registration fixes whether a memory is a queue. Register `base.TensorQueue()` for an empty history and reserve `None` for lazy tensor initialization.
+- `extract_memories` and `load_memories` copy queue containers while retaining tensor references. Use `module.queue` for live edits.
+
+#### spikingjelly.activation_based.layer
+
+- Containers now check single-step mode through ordinary nested blocks. Set `functional.set_step_mode(block, "s")` before wrapping the block.
+- Recurrent containers reject mismatched feedback shapes from the first step. Use `LinearRecurrentContainer` for different input and output widths.
+- Recurrent containers and `DropConnectLinear` include child states in explicit calls and reject unsupported keyword arguments.
+- `DropConnectLinear.reset()` now clears only the masks. Use `functional.reset_net(module)` to reset the activation too.
+
+#### spikingjelly.activation_based.ann2snn
+
+- TD accumulators reject scalar placeholders. Pass tensors or `None`, and keep SpikeZIP step counters as integers.
+- Use `functional.reset_net(op)` between independent sequences. Local `reset()` leaves child states intact in SpikeZIP attention and `TDMultiheadAttention`.
+- SpikeZIP attention resumes cumulative products and static inputs across chunks. Reinitialize converted ViT runtime states for the token counter and pass nonempty sequences.
+- Native `TDMultiheadAttention.functional_forward` returns `((out, None), next_states)`.
+- `TDMultiheadAttention` now inherits from `MemoryModule` directly. Replace `op.x_cum` with `op.attention.x_cum` and include MHA explicitly in `TDModule` type checks.
+- The first four `TDMultiheadAttention` slots (`q_cum`, `k_cum`, `v_cum`, `y_cum`) gained the `attention.` prefix without changing flat order.
+- TD MHA bypasses child forward hooks. Attach hooks and checkpointing to the whole MHA.
+- Built-in multi-input `TDModule` subclasses store cumulative inputs separately and expose `x_cum` as a read-only property. Unpack the old tuple before `y_cum` when restoring initialized explicit states.
+- Custom multi-input `TDModule` subclasses must now declare `input_memory_names` in positional input order, for example `("a_cum", "b_cum")`.
+
+#### spikingjelly.activation_based.learning
+
+- Call `functional_forward` on STDP, MSTDP and MSTDPET learners to compute updates without clearing monitor records or writing weight gradients.
+
+#### spikingjelly.activation_based.neuron
+
+- Simple IF and LIF support native explicit states. Override `single_step_functional_forward` when customizing charge, fire or reset methods.
+- FlexSN now uses its registered static tensors by default in `single_step_functional_forward` and `multi_step_functional_forward`.
+
+#### spikingjelly.datasets
+
+- SpikingJelly now installs `rars` by default so `ESImageNet` can extract multipart archives without a system unpacker.
+- Added `I2EDataset` for loading and decoding Hugging Face I2E datasets.
+- Hugging Face `datasets` (`>=5,<6`) is now a required dependency.
+- `ESImageNet` rejects `split_by="time"` with eight or more frames, even for cached data. Use `custom_integrate_function` to preserve the eight original steps.
+- For multiple frames, `cal_fixed_frames_number_segment_index` emits a `RuntimeWarning` when the time interval rounds down to zero and all events go to the last frame.
+
+#### spikingjelly.activation_based.examples
+
+- The `rl` extra installs Gymnasium and the dependencies for CartPole, Atari, MuJoCo and Box2D examples. Use MuJoCo v5 environment IDs for SAN training and evaluation.
+- Reinforcement learning examples bootstrap from the final observation on timeouts and stop bootstrapping on termination.
+- The `speech` extra installs audio decoders for the Google Speech Commands example, which now computes its confusion matrix with NumPy.
+- DSQN shares frames between replay entries. Use `np.asarray(obs)` to convert the environment's four-frame tuple to a `(4, 84, 84)` array.
+
+#### spikingjelly.activation_based.encoding
+
+- Added the I2EEncoder image-to-event encoder with directional difference kernels and
+  separate positive and negative spike channels.
+
+#### spikingjelly.activation_based.functional
+
+- Conv1d and Conv2d STDP now use matrix products to speed up most updates, with possible differences in floating-point rounding.
+
+#### spikingjelly.activation_based.model
+
+- **Breaking change** — `Spikformer` now returns time-averaged logits shaped
+  `[N, num_classes]` for images and sequences. Replace `model(x).mean(0)` with
+  `model(x)` to preserve the batch dimension.
+
+#### spikingjelly.activation_based.nir_exchange
+
+- `export_to_nir(..., fuse_bn=True)` folds BatchNorm directly after Conv1d or Conv2d in evaluation mode.
+- NIR exchange supports uniform whole-step delays, sum pooling and elementwise scaling in both directions.
+- NIR export converts adaptive average pooling with uniform windows and strides and skips Identity and evaluation-mode dropout.
+- Single-layer NIR exports now save a complete graph, and importing a standalone node returns a graph module with explicit state.
+
+### Fixes
+
+#### spikingjelly.activation_based.quantize
+
+- `clamp_by_linear` returns zeros instead of `nan` for constant inputs whose magnitude or precision rounded the default `eps` away, and no longer overflows on small integer types.
+
+#### spikingjelly.activation_based.encoding
+
+- Linear `LatencyEncoder` uses FP32 for FP16 and BF16 inputs to prevent low-precision
+  rounding from shifting spikes or producing out-of-range firing times.
+
+#### spikingjelly.activation_based.base
+
+- `Delay`, `MaskedPSN` and `SlidingPSN` queues now follow module device and dtype conversions and stay independent across DataParallel replicas.
+- `to_functional_forward` and checkpoint recomputation preserve the original queue objects when restoring module state.
+- `MemoryModule.detach()` detaches tensors and `TensorQueue` histories out of place, truncating backpropagation without changing caller-owned tensors or views.
+
+#### spikingjelly.activation_based.memopt
+
+- `optimize_memory` probes preserve shared memory tensors and shared buffers, restore lazy states and protect gradient history even when the example forward raises.
+
+#### spikingjelly.activation_based.learning
+
+- `fptt_online_training` runs its auxiliary forward from the step's incoming recurrent state and keeps a copy of the replayed gradient, so `zero_grad(set_to_none=False)` no longer changes later updates.
+- `fptt_online_training` now sums squared differences across all parameter elements, removing the dependence of each element's regularization strength on tensor size. Retune `alpha` if you used the previous per-tensor mean.
+
+#### spikingjelly.activation_based.functional
+
+- `fuse_conv_bn_eval_modules` fuses pairs inside single-step `StepModeContainer` blocks, restores memories and removes temporary FX constants even if tracing fails.
+- `t_last_seq_to_ann_forward` and `TLastSeqToANNContainer` accept random modules such as `nn.Dropout` in training mode, drawing independent values at each time-step.
+
+#### spikingjelly.activation_based.layer
+
+- `BatchNormThroughTime1d/2d/3d` raise `ValueError` naming `T` when more than `T` time-steps arrive without `reset()`, instead of `IndexError`.
+- `VotingLayer` raises `ValueError` when the last dimension is not a multiple of `voting_size` instead of silently ignoring the remaining inputs.
+- `DropConnectLinear` raises a clear `ValueError` for training inputs that are not `[B, in_features]`.
+- `ConvTranspose1d`, `ConvTranspose2d` and `ConvTranspose3d` accept the `output_size` argument of their `torch.nn` counterparts in single-step and multi-step modes.
+
+#### spikingjelly.activation_based.lynxi_exchange
+
+- Lynxi IF and LIF neurons now start at the configured `v_reset`, LIF neurons leak toward it, and converted `BatchNorm2d` layers preserve `track_running_stats`.
+
+#### spikingjelly.activation_based.nir_exchange
+
+- NIR export preserves registered memories and voltage traces and keeps FX tensor constants off the original model.
+- In-memory NIR exchange keeps model and graph weights independent.
+- NIR import preserves input decay near one-step LIF time constants and accepts rounded one-step CubaLIF time constants.
+- NIR export rejects invalid PLIF decay values and non-finite timing parameters before writing a file.
+- NIR export rejects incorrect Conv2d output shapes, shared stateful layers, flattening across the batch and additions that would change results.
+- NIR exchange rejects ambiguous inputs and outputs, and import rejects explicit delays on feedback paths to avoid an extra time step.
+
+#### spikingjelly.activation_based.profiler
+
+- Hook-based profilers accept a single model or module class, skip modules without a timed call left after `warmup` instead of dividing by zero, and no longer print an `AttributeError` after a failed constructor.
+
+#### spikingjelly.activation_based.op_counter
+
+- NeuroMC limits MAC reductions, input-gradient partial sums and weight-gradient input reuse to each convolution group.
+- NeuroMC counts module and functional convolutions and linear products once through ATen, including their gradients. Use ATen names and the effective batch size in reports.
+- NeuroMC rejects transposed convolutions and pairs each BatchNorm gradient with its own forward, including repeated calls and selective backward.
+- Lemaire energy estimation accepts `Flatten`, `Unflatten`, `Identity` and eval-mode dropout in strict mode, as these modules perform no arithmetic.
+
+#### spikingjelly.activation_based.neuron
+
+- DSR and GatedLIF reject single-step assignment.
+- Neuron `MemoryModule` classes reject surrogate functions and LIAF activation callbacks that own temporal state.
+- Each neuron now creates its own default surrogate. Pass the same object explicitly to share it across neurons.
+- `MPBNLIFNode` with `learnable_vth=True` and soft reset (`v_reset=None`) now subtracts the learned firing threshold in training, eval and folded inference, which changes the forward pass and the gradient of `a` for existing models.
+- Folded `MPBNLIFNode` with `learnable_vth=True` and soft reset broadcasts the per-channel threshold correctly for convolutional inputs.
+- Fixed residual normalization for `MPBNLIFNode` with soft reset (`v_reset=None`) and a fixed threshold (`learnable_vth=False`) when using `re_parameterize_v_threshold(normalize_residual=True)`.
+- ILC neurons no longer modify their input sequence in place, and ILC and noisy neurons accept `v_reset=None` (soft reset) instead of failing at initialization.
+- `DSRIFNode`, `DSRLIFNode` and `GatedLIFNode` raise `ValueError` for input sequences whose length differs from `T`, instead of failing in backward, raising `IndexError` or truncating the output.
+- Noisy neurons raise `ValueError` for input sequences shorter than `T` instead of `IndexError`.
+- `ActivationAwareIFNode`, `STBIFNode`, `SynapseFilter`, `CubaLIFNode` and the STA Transformer’s spike encoder now raise `ValueError` on shape changes without reset; the encoder preserves state across dtype or device changes.
+- On CPU, IF, LIF, PLIF, QIF, EIF and Izhikevich neurons validate `tau`, thresholds and the surrogate `alpha` like CUDA, and explicit `neuron_storage` training rejects a non-positive `alpha`.
+- CUDA `FlexSN` modules can be first called under `torch.compile` instead of failing on fake tensors; with Torch 2.11 and later this includes `fullgraph=True`.
+- CUDA `FlexSN` Triton kernels round halves to even like `torch.round`, and cores with infinite or NaN constants compile instead of failing with `NameError`.
+- Multi-step CUDA `FlexSN` calls use Torch/HOP for input dtypes unsupported by the Triton runtime, including `torch.float64`.
+- `GatedLIFNode` draws its initial gates from Torch's generator, so `torch.manual_seed` makes them reproducible; seeded values differ from earlier releases.
+- `SimpleLIFNode` accepts `v_reset=None` (soft reset) like `LIFNode` instead of raising `TypeError`.
+- `SlidingPSN` requires `k > 0` and now preserves input history across multi-step calls, so chunked execution matches a full sequence. Call `reset()` between independent sequences.
+- `DSRIFNode`, `DSRLIFNode` and `PSN` print their settings without stray commas; the DSR nodes also show `step_mode`.
+
+#### spikingjelly.activation_based.rnn
+
+- Spiking RNNs now create a separate default `Erf` surrogate for each cell across layers and directions.
+
+#### spikingjelly.activation_based.layer
+
+- `LinearRecurrentContainer` prints its settings without a leading comma.
+
+#### spikingjelly.activation_based.examples
+
+- A2C and spiking A2C now weight each action by its own advantage in the policy loss.
+- Importing CartPole examples preserves the caller's random seeds and cuDNN settings.
+- `SubprocVecEnv` rejects mismatched action counts before any worker advances, preventing hangs.
+- ILC-SAN and Noisy-SAN save a best checkpoint even for short or negative-reward runs, and support CPU evaluation with `--start_model_idx`.
+- ILC-SAN and Noisy-SAN save actor weights and normalization statistics together in each `.pt` checkpoint. For direct loading, read `state_dict`, `mean` and `var` from the file.
+- ILC-SAN training honors `--device_id`, and Noisy-SAN resets its reward-based noise penalty for each model.
+- DSQN computes the mean maximum Q value over exactly `EVAL_LEN` steps, even when the last episode ends later.
+- DSQN stops at `--frame_num` even mid-episode and replaces checkpoints only after a successful write.
+- `common.train_classify.Trainer` stores `args` as a dict and reloads its dataset cache, so `--resume` and `--cache-dataset` work with PyTorch's `weights_only` default.
+- Resumed `Trainer` runs keep the best test accuracy and can extend `--epochs`, following the learning-rate schedule of the new horizon instead of failing after the first epoch.
+- `common.train_classify.Trainer` rejects unknown `--lr-scheduler` and `--lr-warmup-method` names with a clear error instead of a later `TypeError`.
+- `conv_fashion_mnist`, `classify_dvsg` and `rsnn_sequential_fmnist` default `-opt` to `sgd`.
+- `train_flexsn_compile` builds its FlexSN model instead of rejecting the captured surrogate module.
+- `spiking_lstm_text` saves a `state_dict`, so its test mode loads the trained model; retrain models saved by earlier versions.
+- `spiking_lstm_text` normalizes each confusion-matrix row and saves figures before showing them.
+- `cifar10_r11_enabling_spikebased_backpropagation` samples Poisson input at every time-step, supports `-T 1`, and `--pretrained` loads both the authors' checkpoint and its own saved best model.
+
+#### spikingjelly.activation_based.ann2snn
+
+- `RateCodingRecipe` and `LocalThresholdBalancingRecipe` with `fuse_flag=True` skip Conv-BatchNorm fusion for convolution modules called more than once, which changed the outputs of the other calls.
+- `TDMultiheadAttention` now accepts both arguments and ignores `attn_mask` when `is_causal=True`.
+- `TransformerTDEquivalentRecipe` and `STATransformerRecipe` convert `MultiheadAttention` outputs taken with `[0]`, as they already did for `out, _ = attn(...)`.
+- Single-step `TDScaledDotProductAttention` restarts its output accumulator when an input shape changes, like the multi-step path, instead of subtracting the previous output.
+
+#### spikingjelly.datasets
+
+- `SpeechCommands` builds training sample weights when labels are not `0..K-1`, such as `_silence_` mapped to 0, instead of raising `IndexError`.
+- `Bullying10kClassification` sorts categories and files before its every-fifth-file test split, so the split no longer depends on the file system. Delete `events_np/` and frame directories to rebuild it.
+- NAV Gesture keeps every accepted event instead of dropping one trailing event per out-of-order timestamp. Check that `navgesture-walk.zip` or `navgesture-sit.zip`, which SpikingJelly cannot download, is in `download/`, then delete `events_np/` and frame directories to rebuild them.
+- `create_sub_dataset(use_soft_link=True)` copies files when Windows denies the symlink privilege, like the dataset builders, and its debug summary counts copies separately from links.
+- **Breaking change:** SHD and SSC frame datasets now use HDF5 labels. Reuse existing frame caches and [remap old frame checkpoint outputs](https://spikingjelly.readthedocs.io/zh_CN/latest/APIs/spikingjelly.datasets.shd.html#shd-frame-labels) before evaluation.
+- `play_frame` and `save_as_pic` clip pixel values to `[0, 1]`, so large event counts no longer wrap around to dark pixels.
+- Fixed-duration integration returns one frame for simultaneous events in general and SHD/SSC datasets. `integrate_events_by_fixed_duration` rejects non-positive durations.
+
+#### spikingjelly.activation_based.model
+
+- OTTT VGG models support `fc_hw` for lightweight classifiers and raise `ValueError` for non-`None` values with full classifiers.
+- SpikeDHS `newFeature.get_params` returns the non-BatchNorm parameters in its second list instead of putting every parameter in the first.
+- SEW-ResNet `Bottleneck` blocks now compute `IAND` as `shortcut * (1 - residual)`, which can change outputs when reusing weights trained with `IAND`.
+
+#### spikingjelly.activation_based.functional
+
+- `kernel_dot_product(kernel="gaussian")` accepts `x` and `y` with different numbers of rows, like the other kernels.
+- With explicit neuron precision, `if_multi_step` and PLIF inference no longer allocate the full voltage sequence when `store_v_seq=False`, like `lif_multi_step`.
+- `kernel_dot_product(kernel="gaussian")` computes float32 distances in float64 on CPU and CUDA, which reduces cancellation for large, close inputs.
+
+#### spikingjelly.activation_based.lava_exchange
+
+- `CubaLIFNode` copies tensor decays without a `UserWarning`.
+
+#### spikingjelly.activation_based.distributed
+
+- `ChannelShardBatchNorm1d` and `ChannelShardBatchNorm2d` accept `momentum=None` in evaluation and without running statistics, like `torch.nn.BatchNorm2d`.
+
+## 2.1.0 - 2026-11-26
+
+### Neuron interfaces
+
+#### spikingjelly.activation_based.neuron
+
+- Production neurons implement single-step and multi-step dynamics independently; the Simple family applies single-step overrides at every time step.
+- Voltage recording no longer changes sequence dispatch; custom production subclasses must implement their sequence transition independently.
+
+#### spikingjelly.activation_based.functional
+
+- Added explicit-state multi-step functions for LIAF, RAF, KLIF, CUBA-LIF, CLIF, and ternary IF/LIF neurons.
+
+Minor releases may require migration; see the [upgrade guide](https://spikingjelly.readthedocs.io/zh_CN/latest/tutorials/en/migrate_from_legacy.html) before upgrading from 2.0.0.
+
+### Fixes
+
+#### spikingjelly.activation_based.layer
+
+- `DropConnectLinear` preserves parameter gradients during invariant online training. Reinitialize old explicit invariant states and use `_sample_masks` to customize invariant mask sampling in subclasses.
+- `DropConnectLinear` inference handles zero-variance outputs, including silent spikes and zero drop probability.
+- `WSConv2d` honors `padding_mode` (`reflect`, `circular`, `replicate`) instead of always zero-padding.
+
+#### spikingjelly.activation_based.neuron
+
+- LIAF returns its continuous activation in sequence mode, and OTTT/SLTT consistently reject multi-step execution.
+- `GatedLIFNode` preserves feature and one-dimensional sequence layouts instead of adding spatial axes or misaligning channel parameters.
+- `BaseNode` subclasses reject mismatched state shapes instead of silently reinitializing them. Call `functional.reset_net` before changing input shape, or supply matching explicit states.
+- `FlexSN` keeps independent final states when storing HOP or Triton state sequences, allowing `functional.detach_net` to work.
+- `FlexSN.functional_forward` defaults to registered static inputs, enabling functional conversion and checkpointing while preserving explicit overrides.
+- Cold FlexSN CUDA tracing uses deterministic gradient probes and isolates saved-tensor hooks, preserving checkpoint recomputation.
+- `FlexSN` builds Triton kernels for cores that call `Tensor.detach()` on Torch 2.14 and later instead of silently running without them.
+
+#### spikingjelly.activation_based.nir_exchange
+
+- NIR exchange imports without its optional dependencies and reports an installation command when import/export is called without them.
+- `export_to_nir` names called unsupported leaves and built-in atomic step layers, preserving model and container tracing errors; untraceable built-in layers fail immediately.
+
+#### spikingjelly.activation_based.memopt
+
+- Module checkpointing preserves gradients to differentiable buffers while isolating buffer updates during recomputation.
+- Non-leaf buffer commits preserve autograd source tensors and shared bindings instead of modifying sources in-place.
+
+#### spikingjelly.activation_based.precision
+
+- BF16 capability detection queries non-CUDA accelerator backends instead of rejecting them unconditionally.
+
+#### spikingjelly.activation_based.op_counter
+
+- `FlopCounter` and `MemoryAccessCounter` cover more ATen operations used by supported models, including adaptive pooling, nearest-neighbor interpolation backward, dropout, and cuDNN batch normalization.
+- `FlopCounter` counts batch-norm backward without affine parameters and `MemoryAccessCounter` counts `logical_not` as a unary op, instead of raising even with `strict=False`.
+- `ACCounter` counts out-of-place `sigmoid` like `sigmoid_` instead of as zero.
+- `MemoryAccessCounter` reads the indices in max-pooling backward instead of the pooled input, so backward totals with `MaxPool2d` change.
+
+#### spikingjelly.datasets
+
+- Dataset file links fall back to copies when Windows denies symlink privileges, using additional disk space.
+- Lambda-based frame integration uses the `lambda` cache directory on Windows; specify distinct directory names for different functions.
+- `CIFAR10DVSTEBNSplit` reports interrupted split creation instead of loading partial results; remove the partial split directories and marker before retrying.
+- Time-based fixed-frame integration handles empty intervals and ends each frame where
+  the next one starts, so float events on a boundary are counted once; integer
+  timestamps give unchanged frames.
+  Delete cached `frames_number_*_split_by_time` folders to rebuild them with the fix.
+- `SpikingHeidelbergDigits` and `SpikingSpeechCommands` time-split frames no longer
+  raise `IndexError` on silent intervals or drop or double-count boundary events.
+- `SpikingSpeechCommands` downloads the SSC train/valid/test archives instead of the
+  SHD ones, so automatic download no longer fails on the missing `ssc_*.h5` files.
+  A root prepared earlier or by `SpikingHeidelbergDigits` now raises a clear error; use
+  a separate, empty root for SSC.
+
+#### spikingjelly.activation_based.encoding
+
+- `PoissonEncoder` no longer emits spikes for zero-probability FP16/BF16 pixels;
+  seeded spike sequences can change when random draws equal input probabilities.
+- `LatencyEncoder` evaluates logarithmic firing times without exponential overflow
+  for long periods and low-precision inputs, including binary integer inputs.
+- `WeightedPhaseEncoder` outputs spikes in the input floating-point dtype instead
+  of the global default dtype, allowing direct use with layers of matching dtype.
+
+#### spikingjelly.activation_based.functional
+
+- CLIF Triton Sigmoid gradients match Torch's stable tail calculation, preserving representable low-precision gradients.
+- `reset_net` traverses the current network on every call, fixing resets after module changes; reuse `collect_reset_modules` snapshots with `reset_collected_modules` for fixed structures.
+- Removed `invalidate_reset_cache`. Delete its imports and calls; after model changes, rebuild explicit snapshots with `collect_reset_modules`.
+- CUDA IF, LIF and PLIF accelerate matching FP16/BF16 inputs and states with FP32 accumulation per call. Rounding can change spikes near threshold.
+- Explicit `SJ_*_CUDA_IMPLEMENTATION=torch` accepts profiles requiring Torch reference execution, including custom surrogates and non-FP32 states.
+- `kernel_dot_product` evaluates low-precision Gaussian distances in FP32 and retains FP32 outputs under autocast, preserving spike differences and finite similarities.
+- TET cross-entropy accepts class probability targets, including MixUp and spatial targets.
+- `kernel_dot_product` keeps Gaussian squared distances nonnegative, preventing
+  rounded self-similarities above one and resulting BCE failures.
+
+- `spike_similar_loss` matches target dtype to similarities for float64 MSE/BCE
+  compatibility; with autocast disabled, explicit FP16/BF16 inputs now produce
+  matching low-precision MSE/L1 losses instead of FP32.
+
+#### spikingjelly.activation_based.surrogate
+
+- Torch `Sigmoid` surrogate gradients retain representable positive tails in low-precision training.
+- `PoissonPass` preserves the input dtype, allowing matching FP16/BF16/FP64 layers.
+
+#### spikingjelly.activation_based.learning
+
+- FPTT training preserves frozen optimizer parameters and their running-average slots instead of failing on missing gradients.
+
+#### spikingjelly.activation_based.lava_exchange
+
+- `CubaLIFNode` trains scalar or broadcast decay parameters without requiring input or initial-state gradients.
+
+### Changes
+
+- Few-spike, outlier-aware and hierarchically gated neurons add optional native CUDA alongside Triton for eligible FP32 inference, with explicit provider selection and reference fallbacks.
+
+- Neuron dispatch uses version-aware Triton architecture floors in auto mode; explicit Triton attempts retain provider errors.
+- Few-spike tracing and incompatible optional Triton imports retain reference execution in automatic mode.
+
+- ST-BIF uses one-third less FP32 state memory and fewer inference allocations.
+- FlexSN Triton kernels use runtime sequence dimensions and limit time-loop unrolling to shorten compilation for long sequences.
+- Removed `STBIFNode.cur_output`; `functional.stbif_step` and
+  `functional.stbif_multi_step` return `(out, q, acc_q)`. Consume returned spikes,
+  update tuple unpacking, rebuild native extensions and regenerate compiled/exported graphs.
+- `NonSpikingBaseNode(decode="last-mem")` and its noisy variant now return the last membrane
+  potential; unsupported `decode` values raise `ValueError`. Replace `last_mem` or `last-me` with `last-mem`.
+
+## 2.0.0 - 2026-10-18
+
 ### Features
 
-#### SNN Performance Profiling
-
-Module: `spikingjelly.nsys`.
-
-- Added single-host multi-GPU profiling: capture one launcher process tree into
-  one Nsight Systems report, optionally annotate ranks, pipeline stages and
-  microbatches, and control CUDA capture on multiple devices.
-- NVTX labels use readable fields such as `inference step 1 | rank 0 of 2`
-  and `forward | stage 0 | microbatch 2`, preserving zero-based indices.
-  The analyzer only parses the new labels; recapture workloads that used the
-  previous marker format for step and parallel-participant attribution.
-- The offline analyzer emits schema v2 with process/context/stream identities,
-  per-device compute/communication overlap, logical-step completeness and
-  unassigned-event accounting. Uninstrumented CUDA workloads can be analyzed
-  without step markers. Comparison requires schema v2 summaries.
-  Unclosed step CPU durations and incomplete
-  logical-step CPU envelopes/skews are reported as unavailable.
-
-- Added opt-in CUDA capture and NVTX step/stage ranges for Nsight Systems,
-  alongside reusable capture, analysis, and comparison scripts.
-- Capture scripts support CUDA profiler API windows and named sessions controlled
-  with native `nsys start/stop`. Default tracing includes CUDA, NVTX, OS runtime,
-  and Python GIL events; `--trace` can explicitly enable cuBLAS/cuDNN tracing.
-- The standard NSYS capture includes Python GIL hold/wait events and traces
-  CUDA Graph nodes individually without PyTorch function/autograd tracing or
-  Python call-stack sampling; analysis
-  attributes CUDA work across CPU threads and plots CUDA API launches, GPU
-  execution, synchronization waits, and reset alongside four captured steps;
-  offline plots can select a captured step with `--step-index`.
-- Added `benchmark/nsys_snn.sh capture-graph` to preserve build-time NVTX
-  ranges for projection onto CUDA Graph replay nodes in a diagnostic report;
-  analysis emits a GPU stage timeline without implying CPU forward/backward
-  execution on replay.
-- `benchmark.benchmark_snn_single_gpu` now accepts the CuPy neuron backend for
-  single-GPU case and matrix profiling when the optional CuPy dependency is installed.
-- `benchmark.benchmark_snn_single_gpu` now supports Spikformer-S ImageNet-size
-  workloads alongside Spikformer-Ti for launch-overhead and batch-size studies.
-- Added `benchmark/nsys_lif_host_functions.json` as an opt-in NSYS preset for
-  tracing Python work around Triton LIF launches in separate diagnostic runs.
-
-#### Spiking Neurons
-
-Module: `spikingjelly.activation_based.neuron`.
-
-- Point-neuron Triton and CuPy kernels directly access compact, nonoverlapping
-  inputs, states and gradients in any dimension order, including channels-last,
-  and broadcast views obtained from them with `expand`. Other valid strided views
-  remain numerically supported but may be converted. Multi-step inputs retain
-  time as logical dimension zero, including zero time strides. Outputs and returned
-  gradients have independent, nonoverlapping storage; PyTorch reduces gradients
-  back to the sources of broadcast views. Existing backend and dtype restrictions
-  still apply. Benchmark Inductor's default layout policy before disabling
-  layout optimization. Recompile models with a
-  fresh Inductor cache when upgrading: cached CuPy graphs may assume contiguous
-  outputs from the previous implementation.
-- CuPy FP16 PLIF kernels read the shared decay parameter as one scalar and
-  broadcast it to both half2 lanes, avoiding a packed read past the scalar.
-- FlexSN's Triton kernels use masked pointer loads and stores instead of the
-  deprecated block-pointer API.
-
-- Added the torch-only `RAFNode` resonate-and-fire neuron with fixed oscillator
-  parameters, real-valued states, and single-step and multi-step execution.
-- Added `functional.clif_step()` for an explicit two-state ComplementaryLIF
-  transition; `ComplementaryLIFNode` now uses it without changing its outputs.
-- `STBIFNode` now accepts `backend="torch"` or `backend="triton"` in its
-  constructor for both step modes.
-
-#### Spiking Model Families
-
-Module: `spikingjelly.activation_based.model`.
-
-- Added the MA-SNN model family of `Attention Spiking Neural Networks`: the DVS
-  event-stream convolutional network (`MASNN`, `masnn_dvs128_gesture`) and
-  Att-MS-ResNet (`AttMSResNet`, `att_ms_resnet18`) with channel-spatial
-  attention residual blocks. Both default to `LIFNode` with the author
-  thresholds, decay, and rectangular surrogate, and accept `spiking_neuron`
-  plus neuron keyword arguments like the other models in the package.
-
-#### Multi-Dimensional Attention Axes
-
-Module: `spikingjelly.activation_based.layer`.
-
-- `MultiDimensionalAttention` now accepts `use_temporal`, `use_channel`, and
-  `use_spatial` switches to build the author's attention-axis subsets, such as
-  the channel-spatial combination used by Att-MS-ResNet. Defaults keep the
-  previous full temporal-channel-spatial behavior.
-
-#### Serializable Neuron Configuration
-
-Modules: `spikingjelly.activation_based.distributed.vision`,
-`spikingjelly.activation_based.model`, and `spikingjelly.activation_based.layer`.
-
-- Added `NeuronConfig` for serializing neuron and surrogate class paths and
-  JSON-native constructor arguments in distributed Vision configs. Built-in
-  classes resolve directly; external classes must be imported and explicitly
-  registered in every process before model construction.
-- Added `spiking_neuron` and neuron keyword arguments to the backend-configured
-  model families and their shared attention layers. Default neuron parameters
-  remain unchanged; a supplied neuron and its arguments apply to every neuron
-  site in the model.
-
-### Improvements
-
-#### Point-Neuron Execution
-
-Module: `spikingjelly.activation_based.neuron`.
-
-- Reduced CuPy point-neuron addressing overhead for mixed tensor layouts;
-  storage offsets remain 64-bit, including unaligned FP16 views.
-- Isolated Triton point-neuron autotuning by tensor layout and reduced host
-  launch noise with CUDA Graph timing.
-
-#### Triton LIF Backward
-
-Module: `spikingjelly.activation_based.triton_kernel.neuron_kernel.lif`.
-
-- Register the shared standard and mixed-precision LIF backward kernel launch
-  as a Triton operator. Eager execution uses PyTorch's direct launch path;
-  AOT backward tracing retains compiler-visible Triton kernel calls.
-
-#### Triton Operator Registration
-
-Module: `spikingjelly.activation_based.triton_kernel`.
-
-- Select the `triton_op` or CUDA `custom_op` registration mode once at import,
-  and use the matching Triton kernel wrapper throughout the process.
-- Surface operator-registration failures instead of treating them as optional
-  Triton import failures.
-- Direct CUDA calls to registered Triton operators now report missing or broken
-  Triton initialization as an `ImportError` with the original cause.
-- FlexSN now checks the Triton dependency when its Triton backend is selected.
-- Restore FlexSN Triton operator registration on PyTorch 2.6 without changing
-  its operator schemas.
-- Remove `SJ_USE_WRAP_TRITON`. Set `SJ_USE_TRITON_OP=0` before import to retain
-  the opaque CUDA fallback formerly selected by disabling wrapping.
-- Allow the Triton 3.2.0 version required by PyTorch 2.6.0 in the optional
-  Triton dependency.
-
-#### CuPy Neuron Kernel Cache
-
-Module: `spikingjelly.activation_based.cuda_kernel.neuron_kernel`.
-
-- Bounded the IF/LIF/PLIF kernel builders and removed the process-wide surrogate
-  source registry. Single-step IF/LIF compiled graphs no longer depend on
-  temporary Python kernel-object IDs. Previously saved graphs containing the old
-  internal `sj::cupy_*` operator schemas must be recompiled or re-exported.
-
-#### FlexSN Code Generation
-
-Module: `spikingjelly.activation_based.triton_kernel.torch2triton`.
-
-- Generate Triton JIT functions in memory without writing new SpikingJelly
-  codegen `.py` files or retaining generated modules in `sys.modules`.
-  `compile_triton_code_str()` keeps its call and namespace behavior but no longer
-  promises persistent source files or cross-process generated-module reuse.
-  Existing source files are left untouched.
-
-#### Contributor Guidance
-
-- Added repository-wide agent instructions with a required bilingual Sphinx
-  docstring template, public API documentation rules, and validation guidance.
-
-#### Qwen2 ANN2SNN Recipe and Benchmark Integration
-
-Modules: `spikingjelly.activation_based.ann2snn.recipes.qwen2`,
-`benchmark.snn_llm.qwen2`, `benchmark.snn_llm.sglang_models.qwen2`.
-
-- The benchmark Qwen2 collapsed-QCFS SGLang adapter now allocates KV cache for
-  the base KV heads, omitting its identically zero temporal-head tail. Existing Qwen2
-  SGLang artifacts with time-expanded head metadata must be re-exported.
-- The Qwen2 conversion recipe evaluates attention once for its `exact_td` and
-  `qcfs_sg` encodings, whose cumulative Q/K/V remain unchanged after the first
-  temporal slice. The `signed_if` attention path is unchanged.
-
-#### Online Training
-
-Modules: `spikingjelly.activation_based.functional`, `spikingjelly.activation_based.layer`.
-
-- Detach neuron state between OTTT training steps and use terminal spike outputs
-  for loss computation.
-- Call consecutive `OTTTLIFNode` layers, including subclasses, once per step on
-  spikes and propagate their returned spike/trace pair.
-
-#### Learning
-
-Module: `spikingjelly.activation_based.learning`.
-
-- Made `MSTDPLearner` eligibility and reward-derived weight updates follow the
-  synapse device and dtype.
-
-#### DSpike Search Network
-
-Module: `spikingjelly.activation_based.model.spike_dhs`.
-
-- Restored `DSpike` construction after the surrogate-function base API change.
-- Made DGS search parameters follow the module device and dtype across
-  construction, conversion, and stage initialization.
-
-#### Stateful Modules
-
-Module: `spikingjelly.activation_based.base`.
-
-- Fixed `MemoryModule` tensor reset values to follow module device and dtype
-  conversions, so `reset()` no longer restores tensors on the previous device or
-  with the previous dtype.
-
-#### Distributed Training
-
-Module: `spikingjelly.activation_based.distributed.vision`.
-
-- Vision training now stages checkpoints on the writer rank and overlaps their
-  filesystem upload with subsequent work, while bounding each writer to one
-  in-flight checkpoint and reporting failures before the next save or return.
-- Checkpoint writer groups now form without requiring non-writer ranks to
-  synchronize in each singleton Gloo group.
-
-#### Distributed Inference
-
-Module: `spikingjelly.activation_based.distributed.vision`.
-
-- Removed per-batch CUDA synchronization from Vision evaluation and prediction;
-  evaluation timing now uses CUDA events and padding is filtered on the CPU.
-- Vision prediction now uses bounded pinned-memory transfers and a background
-  HDF5 shard writer to overlap output work where execution dependencies allow.
-
-#### Functional Network Configuration
-
-Module: `spikingjelly.activation_based.functional`.
-
-- `set_step_mode` and `set_backend` warnings now state the remedy. A module
-  that only carries a `step_mode` attribute is told to inherit from
-  `StepModule`; a rejected backend is reported together with the current
-  `step_mode` and `supported_backends`, because `supported_backends` can depend
-  on `step_mode`, so `set_step_mode` must be called before `set_backend`
-  (issue #632).
-- `fuse_conv_bn_eval_modules` now treats `StepModule` implementations as FX
-  leaves, allowing evaluation-time Conv-BatchNorm fusion in networks containing
-  multi-step pooling, linear, and other atomic step modules such as SpikingVGG.
-
-### Bug Fixes
-
-#### Functional Forward
-
-Module: `spikingjelly.activation_based.base`.
-
-- `to_functional_forward()` now preserves overridden `forward` methods in
-  `nn.Sequential` subclasses, including temporal containers whose outputs and
-  states depend on step-by-step execution (issue #760).
-
-#### Precision
-
-Module: `spikingjelly.activation_based.precision`.
-
-- Capability reports now preserve the requested PyTorch device type instead of
-  reporting unsupported accelerators as CPU.
-
-#### Spiking Neurons
-
-Module: `spikingjelly.activation_based.neuron`.
-
-- Fixed non-contiguous and broadcast point-neuron layouts failing to compile
-  with Triton 3.3 because of constexpr tuple indexing.
-- Fixed missing decay-parameter gradients in compiled CuPy `ParametricLIFNode`
-  by explicitly saving initial voltage and the visible voltage sequence.
-- Fixed CuPy PLIF backward with an initial voltage dtype different from the
-  input. The voltage conversion is now visible to autograd in eager and compiled
-  execution, so gradients propagate through the same cast used by forward.
-- Restored `MaskedPSN`'s single-step queue update before an overflow error when
-  more than `T` steps are called; the explicit-state function leaves its input
-  queue unchanged on error.
-- Fixed CuPy IF/LIF/PLIF multi-step `torch.compile` on PyTorch 2.11 when a
-  time-step voltage view would otherwise start at a non-16-byte-aligned offset.
-- Fixed `store_v_seq` being ignored when a `BaseNode` subclass (`LIFNode`,
-  `IFNode` and their relatives, plus `lava_exchange.CubaLIFNode`) is stepped
-  in single-step mode, so these neurons wrapped in `LinearRecurrentContainer`,
-  `ElementWiseRecurrentContainer`, or `MultiStepContainer` now expose a
-  `[T, N, *]` `v_seq` that `AttributeMonitor` can record (issue #631).
-  `ComplementaryLIFNode`, which exposes its trajectories only through
-  `store_state_seqs`, still leaves `v_seq` empty in both step modes.
-- `lava_exchange.CubaLIFNode`, which keeps its voltage in `voltage_state`
-  rather than `v`, now also records `voltage_state` into `v_seq` in single-step
-  mode, matching its multi-step trajectory; `store_i_seq` is unchanged and
-  remains multi-step only.
-- The single-step `v_seq` grows until `reset()` is called and copies the whole
-  sequence on every step, so it is intended for monitoring and debugging.
-- `BaseNode.detach()` now also detaches the accumulated `v_seq`, so
-  `functional.detach_net` keeps truncated BPTT bounded when `store_v_seq=True`.
-- `GatedLIFNode` now materialises its previous-spike state with the input dtype,
-  so its multi-step output and membrane state keep the module dtype under half
-  precision instead of being promoted to `float32`.
-- `SlidingPSN` now builds its multi-step gemm weight matrix with the parameter
-  dtype, so a `bfloat16` or `float16` module runs the gemm backend instead of
-  failing with `mat1 and mat2 must have the same dtype`.
-
-### Breaking Changes and Notices
-
-#### Point-Neuron Compilation
-
-Module: `spikingjelly.activation_based.neuron`.
-
-- Regenerate previously compiled or exported CuPy PLIF forward and backward
-  graphs after upgrading. The internal forward operator is now
-  `sj::cupy_multistep_plif_forward_v2`; the backward schema takes `v_init` and
-  the visible `v_seq` instead of a combined voltage buffer. Directly loaded old
-  backward graphs are incompatible. Python neuron call signatures are unchanged.
-- Triton point-neuron autotuning now includes layout metadata in its cache key.
-  Previously unseen layouts can incur additional first-call tuning latency.
-
-#### License Migration
-
-- Updated the project license text and contribution terms to Apache-2.0,
-  preserving bundled third-party notices in `LICENSES/NOTICE` and historical
-  license links. Existing tags and published distributions retain their
-  original licensing records.
-
-#### Distributed Vision Neuron Configurations
-
-Module: `spikingjelly.activation_based.distributed.vision`.
-
-- Inference artifact schema is now version 2. Version 1 artifacts are rejected
-  and must be re-exported. Existing SEW-ResNet34 and Spikformer training
-  checkpoints do not match the updated recipe and must be replaced by new runs.
-
-#### Spikformer Neuron Arguments
-
-Module: `spikingjelly.activation_based.model.spikformer`.
-
-- `tau` and `detach_reset` are now neuron keyword arguments rather than explicit
-  constructor parameters. Existing keyword calls continue to work; callers that
-  passed them positionally must switch to keyword arguments.
-
-#### Spiking Neurons
-
-Module: `spikingjelly.activation_based.neuron`.
-
-- Renamed the SpikeZIP inference neuron `STBIFNeuron` to `STBIFNode`. Update
-  imports and class references; its state dynamics are unchanged.
+#### spikingjelly.activation_based.neuron
+
+- Added `TernaryIFNode` and `TernaryLIFNode` with signed spikes, configurable reset,
+  surrogate gradients and voltage recording; execution is Torch-only, without
+  the paper's learnable spike amplitude or training STE.
+- Added `RAFNode` and the explicit two-state `functional.clif_step` transition.
+- CLIF supports Triton FP32/FP16/BF16 forward, backward and compilation;
+  higher-order gradients and custom/continuous surrogates use Torch.
+- Neuron execution follows tensor device placement: CPU uses Torch; CUDA
+  automatically selects a compatible native CUDA, Triton or Torch implementation.
+- Eager CUDA prefers native kernels; compiled execution prefers Triton;
+  higher-order gradients use Torch reference equations.
+- FlexSN automatically selects Torch, Triton or Torch/HOP, and retained backward
+  graphs remain usable after deleting the node.
+- IF/LIF/PLIF support fullgraph compilation with low-precision state and explicit
+  precision plans.
+
+#### spikingjelly.activation_based.precision
+
+- Renamed precision settings to `neuron_storage`, `neuron_fwd` and `neuron_bwd`;
+  explicit multi-step IF/LIF/PLIF precision uses CUDA Triton.
+
+#### spikingjelly.activation_based.functional
+
+- Added `functional.ternary_if_step` and `functional.ternary_lif_step` for
+  explicit-state single-step execution.
+- Added fused IF/LIF-Linear, sparse/prepacked Linear and spike packing interfaces,
+  with native CUDA acceleration and Torch fallback.
+- Fused IF/LIF-Linear supports compiled forward/backward with seven built-in
+  surrogates; custom surrogates use eager Torch derivatives.
+- Flat spike packing supports CPU, optional Triton CUDA and compilation;
+  decompression accepts an output dtype, defaulting to uint8.
+- `fuse_conv_bn_eval_modules` supports networks containing atomic multi-step
+  modules, including SpikingVGG.
+
+#### spikingjelly.timing_based
+
+- Added experimental FP32 `first_spike_time` solving with first-order implicit gradients;
+  callers must supply complete monotone partitions of the threshold residual.
+- Added experimental FP32 single-spike `CubicSRM`, `CubicConv2d` and `functional.cubic_conv2d`,
+  with compact events and optional Triton acceleration; convolution excludes
+  bias, groups and dilation.
+- Added experimental fixed-kernel `SRM` with multiple continuous spikes and
+  CPU/CUDA FP32/FP64 autograd; overflow and non-finite gradients raise errors.
+- Tempotron now solves continuous events with shunting and returns peak voltage,
+  earliest peak time and first-spike time, with first-order weight/input-time gradients.
+- Optional Tempotron Triton kernels accelerate threshold solving and peak-voltage
+  weight gradients; other gradients use Torch, without CUDA Graph capture.
+- `GaussianTuning` emits differentiable continuous compact events using fixed
+  receptive-field buffers.
+- Added two-layer SRM/CubicSRM MNIST examples; Tempotron MNIST uses threshold-scaled
+  logits and a firing-state penalty, with 40 epochs by default (`--epoch 100` for reproduction).
+
+#### spikingjelly.activation_based.model
+
+- Added MA-SNN (`MASNN`, `masnn_dvs128_gesture`) and Att-MS-ResNet
+  (`AttMSResNet`, `att_ms_resnet18`) with configurable neurons.
+- Added `maxformer_cifar` for the official MaxFormer-4-384 CIFAR configuration.
+- Model families and shared attention layers accept `spiking_neuron` and neuron
+  keyword arguments while retaining their defaults.
+
+#### spikingjelly.activation_based.layer
+
+- `MultiDimensionalAttention` supports `use_temporal`, `use_channel` and
+  `use_spatial` subsets; defaults retain all three axes.
+
+#### spikingjelly.activation_based.distributed.vision
+
+- Added serializable `NeuronConfig`; external neuron classes require explicit
+  registration in every process.
+- Checkpoint uploads and HDF5 prediction writes overlap subsequent work with
+  bounded buffering; evaluation/prediction avoid per-batch CUDA synchronization.
+
+#### spikingjelly.nsys
+
+- Added single-host multi-GPU capture, CUDA Graph diagnostics and analysis of
+  compute/communication overlap, including uninstrumented CUDA workloads.
+- Capture supports profiler windows, named sessions, GIL events and per-node
+  CUDA Graph tracing; offline plots accept `--step-index`.
+- Analyzer reports use schema v2; recapture old NVTX workloads and use v2
+  summaries for comparison.
+
+#### Examples and benchmarks
+
+- Added `examples.plasticity.stdp_mnist`: shallow current-LIF STDP achieves
+  90.2233% mean MNIST accuracy over seeds 0, 1 and 2 with the validation-selected recipe.
+- Added CIFAR-100 MaxFormer/MaxResNet and Tiny ImageNet CLIF training,
+  checkpoint-evaluation and timing workflows in `benchmark/benchmark_image_classification.py`.
+- `benchmark.benchmark_snn_single_gpu` supports Spikformer-S ImageNet-size workloads;
+  `tools/nsys/nsys_snn.sh` provides model profiling.
+- Added installation, numerical/performance and fixed Qwen2.5-0.5B conversion
+  checks under `tools/release/`.
+
+### Improvements and fixes
+
+- Native CUDA/Triton neurons accept compact nonoverlapping, channels-last and
+  broadcast layouts without layout copies, including states and gradients.
+- CLIF's Triton boundary reads strided inputs and gradients directly, avoiding
+  redundant layout copies while preserving contiguous outputs.
+- Padded Triton neuron indices use 64-bit program IDs when needed, preventing
+  int32 overflow for large tensors.
+- IF/LIF/PLIF precision preserves spike input dtype; `store_v_seq=False` avoids
+  redundant voltage storage, and Triton 3.6 LIF backward compiles correctly.
+- Fixed single-step `store_v_seq` recording, including recurrent containers and
+  `CubaLIFNode`; `detach_net` also detaches accumulated voltage sequences (#631).
+- Single-step voltage recording grows until `reset()` and copies the trajectory
+  each step; use it for monitoring/debugging, not performance-critical execution.
+- `CubaLIFNode.store_i_seq` remains multi-step-only; `ComplementaryLIFNode` records
+  trajectories through `store_state_seqs`, not `v_seq`.
+- Fixed Izhikevich detached hard-reset gradients, QIF scalar-decay rounding
+  and GatedLIF half-precision state promotion.
+- Fixed noncontiguous mixed-precision execution on Triton 3.3.
+- Fixed FlexSN fallback for cores without differentiable outputs and restored
+  `MaskedPSN` queue updates before single-step overflow errors.
+- Fixed `MemoryModule.reset()` after device/dtype conversion and preserved
+  overridden sequential `forward` methods in functional conversion (#760).
+- `LinearRecurrentContainer` rejects batch/leading-shape changes without
+  `functional.reset_net(container)`.
+- Fixed OTTT state detachment and consecutive `OTTTLIFNode` spike/trace propagation.
+- Fixed `MSTDPLearner` device/dtype handling, activity validation and retained
+  reward graphs; learner `close()` releases hooks, records and state.
+- Restored `DSpike` construction and DGS search-parameter device/dtype handling.
+- Qwen2 `exact_td`/`qcfs_sg` conversion avoids repeated attention; collapsed-QCFS
+  SGLang uses base KV heads, requiring re-export of older expanded-head artifacts.
+- Restored `WSLinear(gain=True)`, Torch 2.6 spike unpacking and rank-local
+  distributed checkpoint loading; fused kernels report shared-memory limits correctly.
+- Reduced neuron import-time work and scalar ActivationAwareIF temporary allocations.
+- Added `psutil` to the `megatron` extra for distributed checkpoint saving.
+- CLIF task benchmarks now use standard SJ `Rect` gradient boundaries;
+  earlier inclusive-window training records are not directly comparable.
+
+### Breaking changes and migration
+
+- Removed neuron `backend`, `supported_backends`, `functional.set_backend` and
+  duplicate `*_cupy`, `*_triton`, `*_registered` APIs; tensor device selects execution.
+- Use `functional.neuron_implementation` for diagnostics;
+  `SJ_<NEURON>_CUDA_IMPLEMENTATION` remains a strict advanced override.
+- Removed `activation_based/cuda_kernel`, `activation_based/triton_kernel`,
+  experimental neuron wrappers and `SJ_USE_TRITON_OP`; custom neurons use
+  explicit-state transitions or FlexSN.
+- Removed CuPy providers and `cupy11`/`cupy12` extras; optional native CUDA builds
+  (`SJ_BUILD_NATIVE_CUDA=1`) require matching Torch/CUDA tooling and fail when prerequisites are missing.
+- Rebuild native extensions and regenerate compiled/exported graphs for the
+  updated layout support; default wheels remain pure Python.
+- Removed `layer.SpikeLinear`/`SpikeConv*`, `functional.spike_linear`/`spike_conv*`
+  and `save_bool_spike_level` (`SJ_SAVE_BOOL_SPIKE_LEVEL`); use Torch layers with `memopt`.
+- Removed Auto CUDA's translator/DSL, generated-neuron wrappers and
+  `surrogate.cuda_codes()`; fixed neurons use explicit CUDA sources.
+- Removed `cuda_threads`, `cuda_compiler_options`, `cuda_compiler_backend` and
+  `save_spike_as_bool_in_neuron_kernel`, including their `SJ_*` variables.
+- Inference artifacts require schema v2; re-export v1 artifacts, whose neuron
+  configuration still contains a backend.
+- Renamed `STBIFNeuron` to `STBIFNode`; Spikformer positional `tau` and
+  `detach_reset` arguments must become keyword arguments.
+- `learning` is now a package; existing learner imports still work. Replace
+  layer-object step helpers with `functional.learning` tensor rules or learners.
+- Import FPTT/OTTT/SLTT functions from `learning.online_learning` and move examples
+  to `examples.plasticity.{stdp_trace,mstdp,mstdpet,stdp_mnist}`.
+- Remove `MSTDPLearner(batch_size=...)` and reset before batch-size changes;
+  reward `step()` consumes one activity pair per forward and modulates retained eligibility.
+- STDP time constants must be finite and at least one step; reward-rule constants
+  must be finite and positive.
+- Tempotron replaces `T`/`ret_type` with `duration`, takes
+  `(spike_times, input_indices, batch_offsets)` and returns `(v_max, t_peak, t_spike)`;
+  callers supply their loss instead of built-in `mse_loss`.
+- Tempotron uses unit-peak PSPs, shunted continuous peaks, weight initialization
+  std 0.001; rename checkpoint key `model.summation_layer.weight` to `weight`.
+- Tempotron non-firing times are `inf`, grazing does not fire, and output events
+  precede simultaneous inputs.
+- `GaussianTuning.forward` replaces `encode`, takes positive floating-point
+  `duration` and returns compact events; checkpoint buffers are `mu` and `sigma2`.
+- Distributed vision diagnostics now use the package logger; enable its namespace
+  and configure a sink, or use the CLI's JSON progress output.
+- Profiling workloads moved to `examples/profiling/`, NSYS tools to `tools/nsys/`
+  and plotting to `tools/viz/`; retired private benchmark runners are replaced
+  by current entries in `benchmark/README.md` and `benchmark.snn_llm.cli`.
+- The project now uses Apache-2.0 with third-party notices in `LICENSES/NOTICE`;
+  existing tags and published distributions retain their original license records.
+- Current docs retain the V2 migration guide; older tutorials remain in the
+  [legacy documentation](https://spikingjelly.readthedocs.io/zh_CN/0.0.0.0.14/).
 
 ## 2.0.0rc1 - 2026-08-29
 
-### Features
+### Features and improvements
 
-#### CUDA Graph Execution
+#### spikingjelly.activation_based.distributed
 
-Module: `spikingjelly.activation_based.distributed`.
+- Added opt-in model-level CUDA Graph execution for Common/Vision workflows and
+  native MCore integration, with eager fallback for unsupported shapes.
+- Added topology-independent Vision inference artifacts and DP/TP/PP
+  evaluation, prediction and export.
+- Added MCore loss/perplexity evaluation, cached generation and SGLang export
+  without assembling the full model on one GPU.
 
-- Added opt-in manual CUDA Graph execution for Common and Vision training,
-  evaluation, and prediction at the model level rather than as a neuron backend.
-- Added native MCore CUDA Graph integration while preserving runtime-owned
-  buffers and scheduling.
-- Added eager shape fallback plus capture, replay, memory, and timing metrics to
-  the single-GPU benchmark.
+#### spikingjelly.activation_based.neuron
 
-#### Spiking Neurons
+- Added `ComplementaryLIFNode` with single/multi-step Torch execution and
+  optional trajectories for both states.
+- Fixed unintended Triton surrogate FP64 arithmetic, redundant LIF voltage
+  allocation and multi-step backend setup in SEW-ResNet/Spikformer builders.
 
-Module: `spikingjelly.activation_based.neuron`.
+#### spikingjelly.activation_based.memopt
 
-- Added the paper-faithful `ComplementaryLIFNode` with single-step and
-  multi-step PyTorch execution and optional trajectories for both neuron states.
-- Fixed unintended FP64 arithmetic in Triton surrogate gradients by converting
-  runtime `alpha` parameters to FP32.
-- Removed redundant mixed-precision LIF voltage-sequence allocation when
-  `store_v_seq=False`, and routed native storage/compute precision through the
-  standard Triton path.
-- Fixed built-in SEW-ResNet and Spikformer builders so Triton neuron backends are
-  applied after multi-step mode is configured.
+- Added `checkpoint`, state-dict-transparent `checkpoint_module`, stateless
+  `SpikeCompressor` and explicit temporal chunking.
+- Added `optimize_memory` levels 0-4 with configurable checkpoint budgets and
+  spatial/temporal rules, integrated with Vision/MCore training only.
 
-#### Distributed Inference
+#### spikingjelly.activation_based.op_counter
 
-Module: `spikingjelly.activation_based.distributed`.
+- Validated Lemaire, SpikeSim dense and NeuroMC estimates against author
+  code/equations; NeuroMC now uses the author's weight-stationary mapping.
 
-- Added topology-independent Vision inference artifacts with distributed
-  evaluation, prediction, and export across DP, TP, and PP layouts.
-- Added MCore loss/perplexity evaluation, cached TP/PP generation, and SGLang
-  artifact export without gathering the full model on one GPU.
+#### spikingjelly.activation_based.monitor
 
-#### Memory Optimization
+- Added `BaseMonitor.close()` and context managers; `InputMonitor` transforms
+  inputs before forward, and STDP learners safely consume/validate monitor records.
+- `GPUMonitor` stops promptly, reports `nvidia-smi` failures and closes its writer.
 
-Module: `spikingjelly.activation_based.memopt`.
+### Breaking changes and migration
 
-- Added `checkpoint` and state-dict-transparent `checkpoint_module` building
-  blocks for user-defined checkpoint boundaries, stateless input compression
-  through `SpikeCompressor`, and explicit temporal chunking.
-- Added `optimize_memory` as the high-level paper preset with levels 0-4,
-  speed/balanced/memory checkpoint budgets, user-provided spatial and temporal
-  rules, and synchronized decisions within a distributed pipeline stage.
-- Integrated the new configuration with Vision and MCore training while keeping
-  evaluation, generation, prediction, and artifact export free of memopt wrappers.
-
-#### Operation Counters
-
-Module: `spikingjelly.activation_based.op_counter`.
-
-- Added reproducible external validation for the Lemaire, SpikeSim dense, and
-  NeuroMC runtime-energy estimators using pinned author code or published
-  equations. The benchmark covers all official FE/BE/WE fragments from three
-  NeuroMC model families and reports both ranking and absolute-error metrics.
-- Expanded SpikeSim dense validation to 216 Conv2d cases.
-- Lemaire FC validation treats `theta_in` as the observed spike count,
-  consistently with the paper's memory-access and addressing equations.
-- Added a common Conv2d-to-IF cross-validation across 28 VGG and SEW ResNet
-  executions, with pairwise Kendall, Spearman, and log-Pearson correlations for
-  all five energy regimes.
-- NeuroMC now maps dynamically executed module and functional fragments through
-  the fixed author weight-stationary mapping instead of treating each tensor as
-  one memory access.
-
-### Improvements
-
-#### Monitoring
-
-Module: `spikingjelly.activation_based.monitor`.
-
-- Added deterministic hook cleanup through `BaseMonitor.close()` and context
-  managers, and changed `InputMonitor` transformations to run before module
-  forward execution.
-- STDP learners now clear consumed monitor records without invalidating
-  per-layer indexes, reject mismatched input/output record counts, and treat
-  empty record buffers as a no-op.
-- `GPUMonitor` now stops promptly between samples, invokes `nvidia-smi`
-  without a shell, reports command failures, and closes its TensorBoard writer.
-
-### Breaking Changes and Notices
-
-#### Vision Execution Configuration
-
-Module: `spikingjelly.activation_based.distributed.vision`.
-
-- Replaced `PredictionConfig.compile` with `execution_mode`; migrate `False` to
-  `"eager"` and `True` to `"compile"`. The new `"cuda_graph"` value explicitly
-  selects manual graph capture.
-- Vision CUDA Graph is single-rank and does not support FSDP2, FP8, memopt,
-  CuPy neurons, or stored voltage sequences in this release.
-- Replaced the Common Trainer's `--compile` flag with
-  `--execution-mode compile`; removed `--compile-disable-cudagraphs`. Compile
-  backend, mode, and evaluation options now require compile execution mode.
-
-#### FlexSN Migration
-
-Module: `spikingjelly.activation_based.neuron.flexsn`.
-
-- Replaced the separate `FlexSN`/`FlexSNKernel` interfaces with one `FlexSN`
-  module that provides explicit-state `functional_forward` and managed-state
-  `forward` execution.
-- Removed the `num_inputs`, `num_outputs`, `example_inputs`, `example_outputs`,
-  and `requires_grad` constructor arguments. Input/output arities and Triton
-  examples are now inferred automatically.
-- Added registered `static_inputs` for tensor parameters reused at every time
-  step, and standardized states, state sequences, and multiple outputs on
-  tuples.
-- FlexSN no longer accepts empty multi-step sequences or silently falls back
-  from the explicitly selected Triton backend.
-- Consolidated FlexSN's generated Triton execution into one kernel bundle and
-  three private registered operators, with automatic support for scalar and
-  elementwise static Tensor gradients.
-- Reduced the HOP backend to one eager scan and one compiler-visible custom
-  HOP, removing the experimental native scan/while-loop alternatives and
-  their environment flags.
-
-#### Precision Migration
-
-Module: `spikingjelly.activation_based.precision`.
-
-- Replaced `fp8-te` with `fp8`; no compatibility alias or silent precision
-  fallback is retained.
-- Removed the TorchAO FP8 backend and consolidated the Transformer Engine
-  dependency as `spikingjelly[fp8]`.
-- Reduced the public interface to `PrecisionConfig`, `PrecisionArtifacts`, and
-  `prepare_model_for_precision()`. Removed public policy, conversion-helper, report
-  writer, and Triton execution-plan interfaces.
-- Added `triton_storage`, `triton_fwd`, and `triton_bwd` to `PrecisionConfig` for
-  training-time configuration of existing multi-step Triton IF, LIF, and PLIF
-  nodes. Sensitive surrogate operations continue to compute locally in FP32.
-- Added `fp8_fallback_dtype` for CUDA operations outside converted Transformer
-  Engine modules; BF16 is the default for numerical range.
-- Transformer Engine conversion leaves Linear and pointwise Conv1d layers whose
-  dimensions violate FP8 alignment in high precision and reports them as
-  unsupported instead of failing during forward.
-- `distributed.vision` now stores `PrecisionConfig` and supports experimental
-  model FP8 and Triton mixed precision with DDP.
-- Vision checkpoint resume normalizes the former scalar `fp32`, `fp16`, and
-  `bf16` recipe values to `PrecisionConfig`; removed FP8 mode names are rejected.
-- MCore language-model precision remains configured by the native MCore
-  transformer and optimizer configuration.
-
-#### Memory Optimization Migration
-
-Module: `spikingjelly.activation_based.memopt`.
-
-- Replaced `memory_optimization`, `input_compressed_gc`, `GCContainer`,
-  `TCGCContainer`, mutable compressor bases, profile presets, summaries, and
-  module-side `__spatial_split__` hooks with the smaller public API above. No
-  compatibility aliases are provided.
-- MCore training checkpoints whose recipe contains the former `use_snn_memopt`
-  field cannot be resumed directly with the new configuration.
+- Replace `PredictionConfig.compile=False/True` with `execution_mode="eager"/"compile"`;
+  use `"cuda_graph"` for manual capture.
+- Replace Common Trainer `--compile` with `--execution-mode compile`;
+  `--compile-disable-cudagraphs` is removed and compile options require compile mode.
+- Vision CUDA Graph is single-rank and excludes FSDP2, FP8, memopt, CuPy neurons
+  and stored voltage trajectories in this release.
+- `FlexSN` replaces `FlexSNKernel`, with explicit-state `functional_forward`
+  and managed-state `forward`; states, trajectories and multiple outputs use tuples.
+- Remove FlexSN `num_inputs`, `num_outputs`, `example_inputs`, `example_outputs`
+  and `requires_grad`; arities are inferred, and shared tensor parameters use `static_inputs`.
+- FlexSN rejects empty sequences and unsupported explicit Triton requests;
+  experimental native scan/while-loop flags are removed.
+- Replace `fp8-te` with `fp8` and install `spikingjelly[fp8]`;
+  the TorchAO FP8 backend is removed.
+- Precision's public API is `PrecisionConfig`, `PrecisionArtifacts` and
+  `prepare_model_for_precision()`; policy/helper/report-writer/execution-plan APIs are removed.
+- `PrecisionConfig` adds `triton_storage`, `triton_fwd`, `triton_bwd` and
+  `fp8_fallback_dtype` (default BF16); misaligned Linear/pointwise Conv1d layers
+  stay in high precision and are reported as unsupported.
+- Vision supports experimental FP8/Triton precision with DDP and migrates old
+  scalar FP32/FP16/BF16 recipes; removed FP8 names are rejected, and MCore keeps native precision configuration.
+- The new memopt API replaces `memory_optimization`, `input_compressed_gc`,
+  `GCContainer`, `TCGCContainer`, mutable compressors, presets and `__spatial_split__` hooks.
+- MCore checkpoints containing the old `use_snn_memopt` recipe field cannot resume directly.
 
 ## 2.0.0.dev2 - 2026-08-23
 
-### Improvements
+### Features and improvements
 
-#### ANN-to-SNN Conversion
+#### spikingjelly.activation_based.ann2snn
 
-Module: `spikingjelly.activation_based.ann2snn`.
+- Rate-coding percentile calibration now uses exact `torch.quantile`.
 
-- Rate-coding percentile calibration now uses PyTorch's exact
-  `torch.quantile` instead of an internal sampled approximation.
-- Clarified the ANN2SNN quick-start path, recipe-to-converter mapping, and
-  custom recipe extension points in the API and tutorial documentation.
+#### spikingjelly.activation_based.op_counter
 
-#### Operation Counters
+- Added `SimpleEnergy*` estimates combining MAC/AC work and logical neuromorphic
+  memory traffic, with configurable memory cost (default `24.96 pJ/byte`).
+- Added `NeuromorphicMemoryAccessCounter`, runtime module rules through
+  `ModuleCounter`/`ModuleCounterMode`, and provenance/cost settings in reports.
+- FLOP counting uses two FLOPs per MAC, supports fused SDPA and reports skipped operations.
+- Lemaire uses runtime spike activity and its fixed 32-bit IF/LIF memory model;
+  NeuroMC includes register traffic and aggregate SRAM capacities.
+- SpikeSim dense uses the released `c2627bc` PE-cycle formula;
+  event mode remains a separate SpikingJelly sparse model.
 
-Module: `spikingjelly.activation_based.op_counter`.
+#### spikingjelly.activation_based.nir_exchange
 
-- Clarified the basic counting workflow, estimator/module coverage, and the
-  boundary between ATen rules and custom `torch.*` function rules.
-- Replaced the compute-only `ComputeEnergy*` interface with `SimpleEnergy*`,
-  which combines runtime MAC and AC with logical neuromorphic memory accesses.
-- Added `NeuromorphicMemoryAccessCounter` for runtime weight/bias reads and
-  persistent neuron-state reads and writes, independently of host-device memory
-  traffic and the Lemaire analytical model.
-- The Simple Energy default uses `24.96 pJ/byte` for memory traffic and exposes
-  the memory coefficient for explicit hardware-regime overrides.
-- Operation reports now include stable model provenance and the cost
-  configuration required to interpret or reproduce an estimate.
-- FLOP counting uses the GPU roofline convention of two FLOPs per MAC, supports
-  fused scaled-dot-product attention, and exposes skipped ATen operations.
-- Added `ModuleCounter` and `ModuleCounterMode` for runtime module
-  forward/backward rules with shared scope, ignored-subtree, strict-mode, and
-  hook-lifecycle handling.
-- Lemaire, Simple Energy's neuromorphic memory counter, and NeuroMC now share
-  `ModuleCounterMode`; energy formulas and reports remain owned by each model.
-- Lemaire inference now uses runtime spike activity with the paper's IF/LIF
-  compute buckets and fixed 32-bit memory-access regime.
-- NeuroMC runtime energy now follows the author-code variable direction
-  multipliers, includes register traffic, and uses aggregate SRAM capacities.
-- SpikeSim dense energy is locked to the released `c2627bc` PE-cycle formula;
-  event mode is a separately identified SpikingJelly sparse model.
+- Added bidirectional Conv1d/current-LIF conversion and explicit imported graph
+  state; dependencies are `nir>=1.0.7,<2` and `nirtorch>=2.6,<2.7`.
 
-#### NIR Exchange
+#### spikingjelly.activation_based.model
 
-Module: `spikingjelly.activation_based.nir_exchange`.
+- Added QKFormer, MS-ResNet, Max-ResNet, MaxFormer and Spike-driven Transformer v1
+  models/builders, available directly from the model package.
 
-- Added bidirectional NIR conversion for Conv1d and current-based LIF neurons.
-- Imported NIR models now expose neuron and graph state through the returned
-  state value.
-- The NIR optional dependency now supports `nir>=1.0.7,<2` with
-  `nirtorch>=2.6,<2.7`.
+### Fixes
 
-#### Spiking Model Families
+- Corrected Lemaire per-layer SRAM/addressing costs, membrane/spike traffic and
+  grouped/depthwise fanout; unsupported neurons/transposed convolutions are rejected.
+- Spike-convolution counting preserves large integer counts; fused-attention
+  traffic includes masks/biases and their available gradients.
+- Energy profilers accept keyword tensors, exclude probe internals, preserve
+  backward shape metadata and reject rebinding during active contexts.
+- NeuroMC handles repeated backward calls and checkpoint recomputation, and
+  rejects conflicting stage options or ambiguous selective backward.
+- Restored NIR 1.0.8 export, corrected convolution metadata and preserved source
+  neuron memories during export shape inference.
+- Interrupted dataset preparation leaves a `.building` marker;
+  NPZ archives close after reads, and SHD supports spawned DataLoader workers.
+- Fixed DSQN replay batches with NumPy 2.x.
 
-Module: `spikingjelly.activation_based.model`.
+### Breaking changes and migration
 
-- Added QKFormer builders using the existing Q-K attention layer.
-- Added membrane-shortcut MS-ResNet and Max-ResNet builders.
-- Added MaxFormer builders using max-pooling, depth-wise convolution, and the
-  existing SpikingJelly multi-step layers.
-- MaxFormer stage3 now reuses the public `SpikingSelfAttention` module; existing
-  checkpoints using the former private SSA parameter layout require remapping.
-- Added Spike-driven Transformer v1 and its reusable spike-driven self-attention
-  layer.
-- The new model classes and builders are available directly from
-  `spikingjelly.activation_based.model`.
-
-### Bug Fixes
-
-#### Lemaire Memory Accounting
-
-Module: `spikingjelly.activation_based.op_counter`.
-
-- Corrected Lemaire memory accesses to follow the per-layer FNN/SNN formulas,
-  count output spikes and membrane-potential traffic, and price accesses using
-  each layer's local SRAM capacity instead of a global maximum traffic value.
-- Lemaire memory accounting now treats only binary tensors as spike traffic and
-  reports unsupported transposed convolutions instead of applying a dense fallback.
-- Corrected grouped and depthwise spike fanout to use output channels per group.
-- Lemaire profiling now rejects neuron types outside its IF/LIF paper scope
-  instead of returning incomplete compute energy.
-
-#### Operation Counter Accuracy
-
-Module: `spikingjelly.activation_based.op_counter`.
-
-- Spike-convolution counters now use float64 reduction accumulators so large
-  integer event counts are not rounded through float32.
-- Ideal fused-attention traffic now includes positional or keyword masks/biases
-  and available bias gradients.
-- Module-driven energy profilers now accept keyword tensor inputs and reject
-  model rebinding while hooks are active.
-- Neuromorphic convolution probes no longer expose their padding or helper
-  tensor operations to dispatch counters.
-- NeuroMC preserves trainable-parameter shape information required to classify
-  backward fragments after the profiling context exits.
-- Module-driven profilers now reject rebinding throughout an active context,
-  including models that install no module hooks.
-- NeuroMC now rejects conflicting options for a reused stage name, matches
-  repeated module calls in full backward passes, ignores reentrant-checkpoint
-  recomputation, and rejects ambiguous selective backward through a repeated module.
-
-#### NIR Exchange
-
-Module: `spikingjelly.activation_based.nir_exchange`.
-
-- Restored neuron export with NIR 1.0.8 and corrected imported convolution
-  channel metadata.
-- Export shape inference now preserves the source model's neuron memories.
-
-#### Datasets
-
-Module: `spikingjelly.datasets`.
-
-- Dataset preparation now leaves a `.building` marker after interrupted raw or
-  frame preprocessing instead of silently reusing partial output directories.
-- NPZ loaders now close archives after reading, and SHD event datasets can be
-  used by spawned `DataLoader` workers after access in the parent process.
-
-#### Examples
-
-Module: `spikingjelly.activation_based.examples.dsqn`.
-
-- DSQN replay batches now build correctly with NumPy 2.x.
-
-### Breaking Changes and Notices
-
-#### Operation Counter API Migration
-
-Module: `spikingjelly.activation_based.op_counter`.
-
-- Removed `ComputeEnergyCostConfig`, `ComputeEnergyConfig`,
-  `ComputeEnergyProfiler`, `ComputeEnergyReport`, and
-  `estimate_compute_energy`. Use the corresponding `SimpleEnergy*` names and
-  `estimate_simple_energy` instead.
-- Renamed `estimate_spikesim_event_energy` to `estimate_spikesim_energy` because
-  the same entry point supports both dense and event activity models.
-- Lemaire and SpikeSim estimators now default to strict handling of unsupported
-  model paths; partial warning-only reports require an explicit `strict=False`.
-- Removed ineffective NeuroMC `core_type`, `strict`, and
-  `extra_ignore_modules` parameters. Unsupported runtime operations remain
-  fail-closed.
-- NeuroMC stage semantics now use explicit `phase`, `reuse_weights`, and
-  `batch_norm_backward` arguments instead of parsing stage names.
-- Removed unused memory-residency and standalone NeuroMC primitive-counter
-  interfaces that were not connected to the runtime energy profiler.
-- Removed Lemaire's unused non-binary sparsity and custom state-rule settings;
-  `NeuronStateCounter` remains available as an independent diagnostic.
-- Replaced `get_unsupported_ops(counter)` with the mode-independent
-  `get_unsupported(counter)` on all counter modes.
-- `NeuromorphicMemoryAccessCounter` is no longer a context manager and no
-  longer has `bind_model()`; use it through `ModuleCounterMode`.
-- Removed `LemaireAddressingCounter`; Lemaire addressing is now part of the
-  single module-driven Lemaire counter.
-- Manual NeuroMC profiling now requires `bind_model()` before entering the
-  profiler context; module hook registration is owned by `ModuleCounterMode`.
-- Flattened the one-file `analytical_energy` package into
-  `op_counter/analytical_energy.py`; import its public symbols from
-  `op_counter` or `op_counter.analytical_energy` instead of the removed
-  `op_counter.analytical_energy.core` path.
-
-#### NIR Exchange
-
-Module: `spikingjelly.activation_based.nir_exchange`.
-
-- NIR conversion now rejects soft-reset neurons, grouped convolutions, and
-  incompatible heterogeneous neuron parameters instead of silently changing
-  their semantics.
-- Imported NIR models no longer advance implicit module memory. Step-by-step
-  callers must pass the returned state to continue; `state=None` restarts, and
-  `functional.reset_net` does not reset an already returned state value.
-- Recurrent NIR graphs require single-step mode.
-
-#### Model and Example Layout
-
-Modules: `spikingjelly.activation_based.model` and
-`spikingjelly.activation_based.examples`.
-
-- Training helpers and ImageNet/FlexSN training entry points moved out of the
-  model package into `spikingjelly.activation_based.examples`; imports and
-  module commands using the old `model.train_*` paths must be updated.
-- Examples now use one shallow entry per example; shared training code lives in
-  `spikingjelly.activation_based.examples.common`, and example names use
-  lowercase `snake_case`.
-- Model package and model-module wildcard exports now focus on complete models
-  and builders; implementation blocks remain available from their model modules.
-- Composite Spikformer and attention modules are plain `nn.Module` objects;
-  step-mode configuration remains on their atomic child layers.
-- Removed the unused built-in CIFAR10 loader and no-op epoch hooks from the
-  example `Trainer`; active customization points remain model, preprocessing,
-  output, optimizer, and scheduler hooks.
-
+- Replace `ComputeEnergyCostConfig`, `ComputeEnergyConfig`, `ComputeEnergyProfiler`,
+  `ComputeEnergyReport` and `estimate_compute_energy` with their `SimpleEnergy*`
+  equivalents and `estimate_simple_energy`.
+- Rename `estimate_spikesim_event_energy` to `estimate_spikesim_energy`;
+  Lemaire/SpikeSim now default to strict unsupported-path handling (`strict=False` for partial reports).
+- Remove NeuroMC `core_type`, `strict`, `extra_ignore_modules`, and Lemaire's
+  unused non-binary sparsity/custom-state settings; `NeuronStateCounter` remains available.
+- Unsupported NeuroMC runtime operations still fail rather than returning partial estimates.
+- NeuroMC stages use `phase`, `reuse_weights` and `batch_norm_backward`;
+  manual profiling requires `bind_model()` before entering the context.
+- Replace `get_unsupported_ops(counter)` with `get_unsupported(counter)`;
+  use `NeuromorphicMemoryAccessCounter` through `ModuleCounterMode`, without its old context-manager or `bind_model()` API.
+- Removed unused memory-residency/NeuroMC primitive interfaces and
+  `LemaireAddressingCounter`; addressing is included in Lemaire's module counter.
+- Import analytical energy symbols from `op_counter` or `op_counter.analytical_energy`;
+  `op_counter.analytical_energy.core` is removed.
+- NIR rejects soft reset, grouped convolutions and incompatible heterogeneous
+  neuron parameters; recurrent graphs require single-step mode.
+- Continue imported NIR execution with the returned state; `state=None` restarts,
+  while `reset_net` does not reset an already returned state value.
+- Remap MaxFormer stage3 checkpoints using the former private SSA parameter layout.
+- Move `model.train_*` imports/commands to `activation_based.examples`;
+  shared training helpers live in `examples.common` and entry names use `snake_case`.
+- Model wildcard exports contain models/builders; import implementation blocks
+  from their model modules, whose composite networks now use plain `nn.Module`.
+- Removed the example Trainer's unused CIFAR10 loader and no-op epoch hooks.
 
 ## 2.0.0.dev1 - 2026-08-14
 
 ### Features
 
-#### Package Configuration
-
-Module: `spikingjelly.configure`.
-
-- Package-level options are now configured exclusively through `SJ_*`
-  environment variables read when `spikingjelly.configure` is first imported.
-  Assigning `spikingjelly.configure` module attributes is no longer a supported
-  configuration method.
-
-#### Logging
-
-Module: `spikingjelly`.
-
-- Migrated the package logger from stdlib `logging` to Loguru. SpikingJelly is
-  disabled by default and never adds or removes application-owned sinks; applications
-  enable the namespace with `logger.enable("spikingjelly")` and configure sinks
-  separately.
-- Production diagnostics use direct Loguru calls with parameterized formatting;
-  applications own sink configuration and any structured context or stdlib logging
-  integration.
-- Updated the AST policy checker, Loguru performance benchmark, tests, and bilingual
-  API documentation. This is a breaking change: stdlib handlers,
-  `basicConfig()`, `dictConfig()`, and pytest `caplog` no longer capture SpikingJelly
-  records. Tests should attach and remove a temporary Loguru sink instead.
-
-#### Functional State Transitions
-
-Modules: `spikingjelly.activation_based.functional` and
-`spikingjelly.activation_based.base`.
-
-- Added explicit-state functional execution across the framework's stateful
-  modules while preserving regular stateful forward behavior.
-- Regular and functional forward paths now share state transitions, with optimized
-  multi-step implementations retained where needed.
-- Functional conversion directly composes flat sequential modules and uses the
-  registered-memory interface as the fallback for other modules.
-
-#### ANN-to-SNN Conversion
-
-Module: `spikingjelly.activation_based.ann2snn`.
-
-- Added temporal-difference RMSNorm and SiLU operators and conversion support in
-  `TransformerTDEquivalentRecipe`.
-- Added public `Qwen2SNNConfig`, `Qwen2SNNCalibration`, `Qwen2SNNModel`, and
-  `Qwen2SNNRecipe` for calibration-driven, offline layerwise Qwen2 conversion
-  with an explicit `[T, B, S, H]` layout and explicit KV-cache continuation.
-- Added `SignedQCFSSequenceEncoder` and revision-pinned Qwen2.5 correctness,
-  quality, efficiency, and tensor-parallel evaluation tools. These experimental
-  workflows do not claim latency or energy improvements.
-
-#### Precision
-
-Module: `spikingjelly.activation_based.precision`.
-
-- Added optional Transformer Engine FP8 support through
-  `PrecisionConfig(mode="fp8-te")`, including Linear, pointwise Conv1d,
-  LayerNorm, fused LayerNorm patterns, and SDPA adapters.
-- Added `fp8-te` and `fp8-torchao` extras, capability diagnostics, and conversion
-  reports.
-
-#### Triton Neuron Kernels
-
-Module: `spikingjelly.activation_based.triton_kernel.neuron_kernel`.
-
-- Added a multi-step, inference-only Triton backend for
-  `ActivationAwareIFNode` with FP32 and BF16 execution.
-- Added experimental mixed-precision and FP8 IF, LIF, and ParametricLIF kernels,
-  capability probes, execution plans, and benchmarks. FP8 does not
-  consistently outperform BF16 in the measured workloads.
-- Added multi-step Triton training and inference for `ILIFNode`. It reuses
-  `LIFNode` dynamics and configures integer firing through `MultiLevelSpikeCount`.
-- Added an inference-only single-step Triton kernel for the SpikeZIP STBIF
-  neuron, exposed through functional and neuron interfaces.
-
-#### Integer-Valued Spike Conversion
-
-Module: `spikingjelly.activation_based.layer`.
-
-- Added `SpikeCountToBinary` and `TemporalBinSum` for multi-step I-LIF networks,
-  enabling integer-valued training and binary-event evaluation around bias-free
-  weight layers.
-
-#### Layer
-
-Module: `spikingjelly.activation_based.layer`.
-
-- Added `MaxUnpool1d`, `MaxUnpool2d`, and `MaxUnpool3d` step-mode wrappers
-  supporting both `'s'` and `'m'` step modes, so the indices returned by
-  `MaxPool1d/2d/3d(return_indices=True)` can be consumed in multi-step
-  networks (issue #626).
-
-#### Functional Forward
-
-Module: `spikingjelly.activation_based.functional`.
-
-- `seq_to_ann_forward` now also accepts a tuple of tensors sharing the same
-  `[T, batch_size]` leading dimensions; each element is flattened and passed
-  to the stateless module as a positional argument (issue #626).
-
-### Bug Fixes
-
-#### Activation-Based Layers
-
-Module: `spikingjelly.activation_based.layer`.
-
-- Fixed `DropConnectLinear(p=0)` rarely dropping weights or biases when the
-  random sampler returned exactly zero.
-- Fixed `TemporalEffectiveBatchNorm3d` rejecting valid multi-step 3D inputs.
-
-#### Activation-Based Surrogate Functions
-
-Module: `spikingjelly.activation_based.surrogate`.
-
-- Fixed non-spiking `LogTailedReLU` returning `NaN` for negative inputs.
-
-#### ANN-to-SNN Conversion
-
-Module: `spikingjelly.activation_based.ann2snn`.
-
-- Fixed TD operators retaining full cumulative sequences instead of compact
-  final-step state.
-- Fixed FX conversion on PyTorch 2.6 and 2.7 for dynamic `torch.reshape`
-  calls and forward signatures containing PEP 604 union annotations.
-- Fixed signed QCFS boundary replay and statistics for non-last channel
-  dimensions.
-- Fixed SpikeZIP STBIF Triton state rounding at exact half-integers to match
-  Torch ties-to-even semantics.
-- Fixed converted Qwen2 position IDs, cache validation, and calibration
-  metadata checks.
-
-#### Activation-Based Sequence Forwarding
-
-Modules: `spikingjelly.activation_based.functional`,
-`spikingjelly.activation_based.layer`.
-
-- Fixed time-last containers advancing stateful modules through stateless
-  vectorization and preserved tuple outputs from sequence-to-ANN forwarding.
-
-#### Memory Optimization
-
-Module: `spikingjelly.activation_based.memopt`.
-
-- Fixed temporally chunked gradient checkpointing for sequence lengths that are
-  not divisible by the requested chunk count and warned when the count exceeds
-  the sequence length.
-- Restored deepcopy and multiprocessing spawn support for stateful gradient
-  checkpointing containers.
-- Invalid local-rank environment variables now raise a clear error instead of
-  silently falling through to another CUDA device source.
-
-#### Learning
-
-Module: `spikingjelly.activation_based.learning`.
-
-- Fixed STDP learners retaining network or reward autograd graphs across
-  iterations.
-
-#### Recurrent Networks
-
-Module: `spikingjelly.activation_based.rnn`.
-
-- Fixed stacked spiking RNN final states and dropout placement.
-
-#### Models
-
-Module: `spikingjelly.activation_based.model.spiking_vggws_ottt`.
-
-- Fixed `OTTTSpikingVGG` ignoring its requested `drop_rate`.
-
-#### Triton Neuron Kernels
-
-Module: `spikingjelly.activation_based.triton_kernel.neuron_kernel`.
-
-- Fixed gradients for non-contiguous upstream tensors in stable multi-step
-  IF/LIF/ParametricLIF kernels.
-
-#### Surrogate CUDA Code Generation
-
-Module: `spikingjelly.activation_based.cuda_kernel.auto_cuda`.
-
-- Fixed `LogTailedReLU` `cuda_codes` for `dtype="half2"`: previously produced
-  non-compiling CUDA because `if_else_else` mixed scalar and vector half
-  intrinsics, `constant` rendered integer inputs as invalid C++ literals,
-  and the binary selector formula accumulated rather than selecting.
-  The half2 and float paths now compile and produce the documented
-  piecewise gradient.
-
-#### Timing-Based Neurons
-
-Module: `spikingjelly.timing_based.neuron`.
-
-- Fixed `Tempotron` outputs when batch or output-feature size is one.
-
-### Improvements
-
-#### CuPy Neuron Backend
-
-Modules: `spikingjelly.activation_based.neuron`,
-`spikingjelly.activation_based.functional`,
-`spikingjelly.activation_based.cuda_kernel`.
-
-- Consolidated built-in CuPy execution under functional APIs and
-  `backend="cupy"` dispatch; removed duplicate `neuron_cupy` and
-  `neuron_cupy_lite` paths.
-- Moved concrete kernels to `cuda_kernel.neuron_kernel`, organized by
-  single-step and multi-step role; `auto_cuda` now contains only code generation.
-- Reused generated `RawKernel` objects through a bounded compile-identity cache
-  and kept nonlinear custom-op context tokens on CPU, avoiding repeated wrapper
-  construction and device-to-host token reads.
-
-#### CUDA SpikeLinear Kernels
-
-Module: `spikingjelly.activation_based.cuda_kernel.spike_linear`.
-
-- Experimental v3 bit-packed and sparse row-index SpikeLinear kernels now accept
-  FP32, FP16, and BF16 tensors, accumulate in FP32, and return the input dtype.
-
-#### Timing-Based Models
-
-Modules: `spikingjelly.timing_based.encoding`,
-`spikingjelly.timing_based.neuron`.
-
-- Simplified `GaussianTuning` and `Tempotron` to direct PyTorch operations.
-
-#### Distributed Training and Inference
-
-Module: `spikingjelly.activation_based.distributed`.
-
-- Added a Megatron Core training module for large SNN Transformers with DP, TP,
-  PP, sequence parallelism, distributed optimization, and sharded checkpoints.
-- Added native PyTorch DDP/FSDP2 and pipeline-parallel vision training with
-  architecture-specific channel TP/PP for SEW-ResNet34 and head/channel TP/PP
-  for Spikformer-S.
-- Added shared channel-sharded Conv/BatchNorm primitives for custom SNN parallel
-  training loops; stateful neurons consume their local-channel tensors directly.
-- Added a functional `[T, B, S, H]` to `[S, T*B, H]` temporal envelope that keeps
-  complete SNN time windows rank-local and safe under pipeline recomputation.
-- Added repository benchmark workloads for MCore-native SpikeLM BF16 pretraining
-  and Qwen2.5 `qcfs_sg` FP8 fine-tuning, including deterministic Hugging Face
-  weight import.
-- Added Transformer Engine context parallelism that shards only token length `S`
-  while keeping complete SNN time windows `T` rank-local.
-- Added TP/PP model execution with optimizer-boundary checkpoint loading,
-  functional per-call SNN state, and MCore static KV-cache prefill/decode.
-- Corrected Qwen2 input-calibration checkpoint metadata so TP ranks restore the
-  replicated scale without duplicate main shards.
-- Added standalone Vision evaluation and ordered logits-only HDF5 prediction
-  with replicated DP, FSDP2, TP, and PP. `EvaluationConfig` requires targets and
-  returns aggregate metrics; `PredictionConfig` ignores targets and prediction
-  returns no metrics. Canonical inference artifacts can be restored under a
-  different TP/PP topology.
-- Added a bounded forward-only Vision pipeline schedule for inference, avoiding
-  training-schedule state and cross-batch work accumulation. Communication-aware
-  SEW-ResNet34 boundaries and balanced six-block Spikformer stages provide stable
-  PP throughput above one GPU.
-- Changed the SEW-ResNet34 and Spikformer PP stage boundaries for both training
-  and inference. Vision PP checkpoints created before this change cannot be
-  resumed; checkpoints without PP are unaffected.
-- Rejected PP4 for the four-block Spikformer because its fourth stage would
-  contain only the classifier head; PP1 and PP2 remain supported.
-- Added inference capacity benchmarks that sweep Vision and MCore evaluation
-  batches through measured capacity boundaries with a 2x/1.5x search. Three-run
-  throughput-memory plots reuse the training-figure style and report per-rank
-  and global batches separately.
-  Vision and MCore evaluation support untimed warmup batches; Vision excludes
-  DataLoader work from reported throughput.
-- Added optimizer-free MCore loss/perplexity evaluation with DP/TP/PP/CP and
-  explicit forward-only pipeline microbatches, plus DP-sharded cached generation
-  with exact prompt ordering.
-- Renamed the previous low-level `distributed.llm.generate(transformer_config,
-  model_provider, ...)` API to `generate_mcore(...)`. The `generate(...)` name now
-  accepts `MCoreGenerationConfig` and `input_ids`; existing low-level callers
-  must use `generate_mcore`.
-- Added a managed, model-independent SGLang 0.5.17 offline Engine with an
-  explicit external-model package. Reference Qwen2 and SpikeLM adapters live in
-  `benchmark/snn_llm` rather than the SpikingJelly wheel.
-- Added `export_sglang_artifact()`, a distributed MCore-to-sharded-safetensors
-  exporter that delegates model weight mapping to a stage callback and never
-  requires the complete model to fit on one GPU. Tokenizer assets are copied
-  without assuming a tokenizer family.
-- Replaced the experimental one-shot SGLang generation interface with the
-  managed `SGLangEngineConfig` and `open_sglang_engine()` lifecycle. Sampling,
-  variable-length token IDs, asynchronous generation, and streaming use the
-  native SGLang Engine interface.
-- Excluded dataset indexing and collation from MCore evaluation timing while
-  retaining H2D transfer, model execution, communication, and metric reduction.
-- Added a reproducible two-panel SGLang result figure showing fixed-workload
-  TP/PP/DP scale-out and Radix shared-prefix reuse, backed by the downloadable
-  measurement CSV.
-- Added typed `distributed.llm.ModelConfig` subclasses that own MCore
-  `TransformerConfig` and their model builder, matching the vision declaration
-  style; `plan_training()` returns a TP/PP/CP configuration accepted by
-  `train(config)` without a global registry or untyped builder kwargs.
-- Added serializable `distributed.vision.TrainingConfig`, ImageFolder datasets,
-  optimizer-boundary distributed checkpoints, and `train_classification(config)`
-  for image classification. SEW-ResNet34 and Spikformer distributed recipes are
-  owned by their corresponding `activation_based.model` modules; serialized
-  targets from the previous `distributed.vision` model paths are migrated when
-  loaded. Direct imports from `distributed.vision` must move to the corresponding
-  `activation_based.model` submodule.
-- Added importable Vision classification loss functions with serializable keyword
-  arguments shared by non-pipeline and pipeline training and validation.
-- Added model-owned Vision `step_mode` configuration. Classification training now
-  runs an explicit outer time loop for single-step SEW-ResNet34; the intrinsically
-  multi-step Spikformer and single-step PP, memopt, and Triton combinations are
-  rejected explicitly.
-- Added `SpikformerCIFAR10Config` with the official 32×32, 4×4-patch, 384-channel,
-  12-head, 4-block architecture while reusing the existing TP, PP, and FSDP2 paths.
-- Added serializable batch-level Vision mixup through `TrainingConfig.mixup_alpha`.
-- Added explicit Vision `input_layout` handling for static `NCHW` images and
-  default-collated `NTCHW` neuromorphic frame sequences.
-- Added rank-zero JSON progress output after every Vision training epoch with
-  optimizer step, train loss, validation loss, and validation accuracy.
-- Fixed `functional.set_step_mode()` changing the single-step modules owned by
-  multi-step and sequence-to-ANN containers.
-- Fixed single-step DDP buffer synchronization by broadcasting once before each
-  complete temporal window instead of once per single-step forward.
-- Added SpikingJelly memopt checkpointing for deterministic SNN temporal
-  transforms, with non-overlapping MCore selective `core_attn` recomputation as
-  a memory fallback. Full MCore recomputation is never selected automatically.
-- Kept channel-sharded BatchNorm in full precision under combined TP and FSDP2,
-  fixing BF16 running-statistic dtype failures.
-- Normalized SpikeLM activations before the spiking transition and returned an
-  integer MCore token count, keeping deep BF16 training gradients finite.
-- Made the packed `[S, T*B, H]` temporal envelope contiguous for MCore sequence
-  parallel all-gathers.
-- Reported Vision and LLM throughput after configurable warm-up steps, including
-  maximum per-rank and summed allocated/reserved peak memory across ranks.
-
-#### Triton Neuron Runtime
-
-Module: `spikingjelly.activation_based.triton_kernel.neuron_kernel`.
-
-- Reduced memory usage with `store_v_seq=False` by retaining only the final
-  membrane potential.
-- PLIF and STBIF kernels now load scalar tensor parameters directly on device,
-  avoiding device-to-host scalar reads during kernel dispatch.
-- Removed the redundant `supports_triton_fp8_e4m3fn()` and
-  `supports_triton_fp8_e5m2()` helpers. Use
-  `supports_triton_fp8_neuron_forward(dtype, device, compute_dtype)` or the
-  corresponding backward capability API.
-- Removed the test-oriented `flexsn_kernel_registry_info()` helper; FlexSN
-  kernel handles remain managed internally by the registered-op lifecycle.
-
-### Breaking Changes and Notices
-
-#### Dataset Utility API Changes
-
-Module: `spikingjelly.datasets.utils`.
-
-- **Breaking change:** removed `save_every_frame_of_an_entire_DVS_dataset()`,
-  `save_frames_to_npz_and_print()`, and `fast_split_to_train_test_set()`. Construct
-  datasets directly and use `save_as_pic()`, `numpy.savez`, or
-  `split_to_train_test_set()` for the corresponding operations.
-
-#### Timing-Based API Changes
-
-Module: `spikingjelly.timing_based.encoding`.
-
-- **Breaking change:** `GaussianTuning.encode(max_spike_time=0)` now uses the
-  empty encoding window directly, marking every neuron inactive, instead of
-  silently replacing zero with `100`.
-
-#### Neuron Execution Backends
-
-Modules: `spikingjelly.activation_based.neuron` and
-`spikingjelly.activation_based.functional.neuron`.
-
-- **Breaking change:** removed the per-neuron `backend="inductor"` option from
-  IF, LIF, and PLIF nodes, together with their dedicated compiled-function cache
-  and functional APIs. Use `backend="triton"` for dedicated CUDA kernels, or use
-  `backend="torch"` and compile the complete model with `torch.compile`.
-- **Breaking change:** removed the equivalent `backend="inductor"` alias from
-  FlexSN. Its Triton custom operators and internal kernel state now consistently
-  use `triton` in their names; the supported FlexSN backends are `"triton"`,
-  `"torch"`, and `"hop"`.
-
-#### Functional Forward API Changes
-
-Module: `spikingjelly.activation_based.base`.
-
-- **Breaking change:** `to_functional_forward()` now returns a function with the
-  grouped interface
-  `(inputs, states, **kwargs) -> (outputs, updated_states)`. Both `inputs` and
-  `outputs` remain tuples when they contain one tensor. Replace calls such as
-  `output, state = forward(x, state)` with
-  `outputs, states = forward((x,), (state,))` and read the single output from
-  `outputs[0]`.
-
-#### Neuron Extension API Changes
-
-Module: `spikingjelly.activation_based.neuron`.
-
-- **Breaking change:** production neuron classes now define their dynamics solely
-  through functional state transitions and no longer provide
-  `neuronal_charge()`, `neuronal_fire()`, or `neuronal_reset()`. Custom neurons
-  that override these hooks must use `SimpleBaseNode` or implement
-  `single_step_functional_forward()`.
-- **Breaking change:** removed `BaseNode.v_float_to_tensor()`. Custom functional
-  modules that require input-dependent state initialization should override
-  `materialize_states(inputs, states, step_mode)`.
-- **Breaking change:** sequence caches such as `v_seq`, `i_seq`, and `state_seqs`
-  are no longer functional states. Functional forward returns only recurrent
-  states; regular multi-step forward stores the requested sequences on the module.
-- **Breaking change:** `MemoryModule` subclasses without functional or regular
-  forward semantics now raise `NotImplementedError` when called. Stateful
-  learners such as `STDPLearner`, `MSTDPLearner`, and `MSTDPETLearner` continue
-  to expose their computation through `step()`.
-
-#### Logging-Controlled Diagnostics
-
-- Replaced diagnostic `verbose` controls with the package logger; configure
-  `spikingjelly.logger.logger` to control output.
-
-#### Surrogate CUDA Code API Changes
-
-Module: `spikingjelly.activation_based.surrogate`.
-
-- Removed the redundant `SurrogateFunctionBase.cuda_code()` interface. Implement and call `cuda_codes(y, x, dtype)` for surrogate-gradient CUDA code generation; `dtype` is `"float"` or `"half2"`.
-
-#### CuPy Neuron Backend API Changes
-
-Modules: `spikingjelly.activation_based.functional` and
-`spikingjelly.activation_based.cuda_kernel`.
-
-- Removed `spikingjelly.activation_based.neuron_cupy` and
-  `spikingjelly.activation_based.neuron_cupy_lite`; use functional CuPy APIs or
-  neuron-node `backend="cupy"` dispatch.
-- Moved custom-kernel imports from
-  `spikingjelly.activation_based.cuda_kernel.auto_cuda.neuron_kernel` to
-  `spikingjelly.activation_based.cuda_kernel.neuron_kernel.multi_step`.
-- `if_step_cupy` now takes `(x, v, v_threshold, v_reset, surrogate_function, detach_reset=False)` and
-  `lif_step_cupy` takes `(x, v, tau, decay_input, v_threshold, v_reset, surrogate_function, detach_reset=False)`;
-  caller-created forward/backward kernels are no longer accepted.
-
-#### ANN-to-SNN API Changes
-
-Module: `spikingjelly.activation_based.ann2snn`.
-
-- Removed the generic `ActivationRule`, `HookFactory`, `ReLURule`,
-  `ThresholdOptimizer`, and `NeuronFactory` extension points and the
-  corresponding `RateCodingRecipe` constructor arguments. Custom graph
-  conversion behavior should be implemented as an `FXConversionRecipe`;
-  custom neuron construction now uses a scale-aware callable passed as
-  `RateCodingRecipe(neuron_factory=...)`.
-- Removed the unreleased `"transformer_spike_equivalent"` recipe string;
-  use `"transformer_td_equivalent"`.
-- Removed the no-op `strict` argument from `SpikeZIPQANNRecipe`; it only
-  accepted the default value and did not select another behavior.
-
-#### Distributed API Changes
-
-Module: `spikingjelly.activation_based.distributed`.
-
-- **Breaking change:** replaced the unreleased Analyze/Plan/Apply API,
-  `SNNDistributedConfig`, `SNNDistributedRuntime`, generic model registry, and
-  separate pipeline runtime with workload namespaces. Use
-  `distributed.vision.TrainingConfig` for native PyTorch vision training,
-  `distributed.llm.TrainingConfig` for MCore LLM training, or the root
-  `tensor_parallel` primitives in a custom loop. No aliases are retained.
-- **Breaking change:** replaced the experimental `SGLangGenerationConfig`,
-  `create_sglang_engine()`, and one-shot `generate_sglang()` interfaces with
-  `SGLangEngineConfig` and the managed `open_sglang_engine()` context. Request
-  generation now uses the native SGLang Engine interface.
-
-#### Learning API Changes
-
-Module: `spikingjelly.activation_based.learning`.
-
-- Removed the unused `tau_trace` argument from
-  `mstdpet_linear_single_step()`; eligibility traces are updated by
-  `MSTDPETLearner`.
-
-#### Operation-Counting API Changes
-
-Module: `spikingjelly.activation_based.op_counter`.
-
-- Removed the redundant `SpikeSimEventEnergyProfiler` and
-  `SpikeSimEventEnergyReport` aliases. Use `SpikeSimEnergyProfiler` and
-  `SpikeSimEnergyReport`.
-- Removed the legacy memory-residency interfaces; they were not connected to
-  the current GPU traffic or NeuroMC runtime models.
-- Removed `SpikeSimEnergyProfiler.add_warnings()`; warning collection is now
-  internal to the SpikeSim estimate entry point.
-- `MemoryHierarchyConfig` now represents the single supported NeuroMC v1
-  hierarchy directly. Construct it with `MemoryHierarchyConfig()` and use
-  `dataclasses.replace()` for modified copies; the redundant
-  `neuromc_like_v1()` and `copy()` methods and configurable `preset_name` /
-  `technology_nm` constructor fields were removed. Reports retain the
-  `"neuromc_like_v1"` preset name.
-
-#### Precision API Changes
-
-Module: `spikingjelly.activation_based.precision`.
-
-- `PrecisionConfig.from_any()` now accepts only `None`, `PrecisionConfig`, a
-  precision-mode string, or a dictionary using the current `mode`,
-  `strictness`, `fp8_recipe`, and `device` fields. Replace the legacy
-  `precision`, `precision_strict`, and `fp8_report` aliases and attribute-style
-  configuration objects with these explicit inputs.
-- `Float8TorchAOPolicy` no longer accepts `strict` or `fp8_recipe`, and
-  `Float8TransformerEnginePolicy` no longer accepts `strict`. Pass these
-  settings through `PrecisionConfig` and `prepare_model_for_precision()`;
-  `Float8TransformerEnginePolicy` retains its effective `fp8_recipe` argument.
-
-#### Triton Utility Changes
-
-Module: `spikingjelly.activation_based.triton_kernel.triton_utils`.
-
-- Removed the documented `ensure_cleanup_tmp_python_files()` decorator. Callers
-  that create temporary Python files should own their lifecycle with
-  `tempfile` context managers.
-- Removed `torch_dtype_for_triton_compute_dtype()`. Use
-  `normalize_triton_compute_dtype_name()` when validating configuration or
-  `resolve_triton_compute_dtype()` when constructing a Triton kernel.
-
-#### Triton Neuron Kernel API Changes
-
-Module: `spikingjelly.activation_based.triton_kernel.neuron_kernel`.
-
-- Replaced `TritonNeuronForwardPlan` and
-  `prepare_triton_neuron_forward_plan()` with `TritonNeuronExecutionPlan` and
-  `prepare_triton_neuron_execution_plan()`. The `compute_dtype` argument and
-  related fields are now named `forward_compute_dtype`,
-  `forward_compute_dtype_name`, and `forward_compute_tl_dtype` to distinguish
-  forward and backward execution.
-- Removed `TritonNeuronExecutionPlan.matches()`; prepare a plan for the current
-  arguments instead of maintaining a second normalization/comparison path.
-- Removed the legacy
-  `multistep_{if,lif,plif}_mixed_precision_forward{,_with_plan}` aliases. Use
-  `multistep_{if,lif,plif}_mp` and
-  `multistep_{if,lif,plif}_mp_with_plan`.
-
-#### Dependencies
-
-- Removed Pydantic from SpikingJelly's runtime and documentation dependencies
-  after replacing its internal timing-based validation. Projects that use
-  Pydantic directly must declare it as their own dependency.
-- Removed the unused `einops` dependency from the runtime, source, and
-  documentation dependency lists.
+#### spikingjelly.configure and spikingjelly.logger
+
+- Configure package options through `SJ_*` variables before first import;
+  assigning `spikingjelly.configure` attributes is no longer supported.
+- SpikingJelly now uses Loguru, disabled by default; applications enable
+  `logger.enable("spikingjelly")` and own sink configuration.
+
+#### spikingjelly.activation_based.base
+
+- Added explicit-state functional execution across stateful modules while
+  retaining regular stateful forward and optimized multi-step paths.
+
+#### spikingjelly.activation_based.ann2snn
+
+- Added TD RMSNorm/SiLU and `TransformerTDEquivalentRecipe` conversion support.
+- Added experimental `Qwen2SNNConfig`, `Qwen2SNNCalibration`, `Qwen2SNNModel` and
+  `Qwen2SNNRecipe` for calibrated, offline layerwise conversion with explicit
+  `[T, B, S, H]` layout and KV-cache continuation.
+- Added `SignedQCFSSequenceEncoder` and revision-pinned Qwen2.5 evaluation tools;
+  these experiments do not establish latency or energy gains.
+
+#### spikingjelly.activation_based.precision
+
+- Added optional Transformer Engine FP8 via `PrecisionConfig(mode="fp8-te")`,
+  covering Linear, pointwise Conv1d, LayerNorm/fused patterns and SDPA adapters.
+- Added `fp8-te`/`fp8-torchao` extras, capability diagnostics and conversion reports.
+
+#### spikingjelly.activation_based.triton_kernel.neuron_kernel
+
+- Added multi-step inference for `ActivationAwareIFNode` (FP32/BF16), multi-step
+  training/inference for `ILIFNode`, and single-step inference for SpikeZIP STBIF.
+- Added experimental mixed-precision/FP8 IF/LIF/PLIF kernels;
+  FP8 did not consistently outperform BF16 in measured workloads.
+
+#### spikingjelly.activation_based.layer and functional
+
+- Added `SpikeCountToBinary`/`TemporalBinSum` for integer-spike training and
+  binary-event evaluation around bias-free weight layers.
+- Added single/multi-step `MaxUnpool1d`, `MaxUnpool2d` and `MaxUnpool3d`;
+  `seq_to_ann_forward` accepts tuple
+  inputs sharing `[T, batch_size]` dimensions and preserves tuple outputs (#626).
+
+#### spikingjelly.activation_based.distributed
+
+- Added MCore LLM training with DP/TP/PP, sequence/context parallelism,
+  distributed optimization and sharded checkpoints, keeping SNN time windows rank-local.
+- Added native DDP/FSDP2 Vision training, SEW-ResNet34/Spikformer TP/PP and
+  channel-sharded Conv/BatchNorm primitives for custom loops.
+- Added serializable Vision `TrainingConfig`, model-owned recipes, importable
+  losses and `mixup_alpha`.
+- Vision `input_layout` supports static `NCHW` images and default-collated
+  `NTCHW` neuromorphic frames.
+- Added `SpikformerCIFAR10Config` for the official 32×32, four-block configuration.
+- Added typed LLM `ModelConfig` subclasses and `plan_training()` configurations
+  accepted by `train(config)`.
+- Added Vision aggregate evaluation and ordered logits-only HDF5 prediction;
+  prediction ignores targets and returns no metrics, and artifacts support topology changes.
+- Added optimizer-free MCore loss/perplexity evaluation and DP-sharded cached
+  generation with exact prompt ordering.
+- Added managed SGLang 0.5.17 engines and distributed `export_sglang_artifact()`;
+  Qwen2/SpikeLM adapters live in `benchmark/snn_llm`, outside the wheel.
+- Added SpikeLM BF16 pretraining, Qwen2.5 `qcfs_sg` FP8 fine-tuning and
+  throughput/memory benchmarks with configurable warmup and per-rank reporting.
+
+### Improvements and fixes
+
+- Fixed `DropConnectLinear(p=0)`, valid multi-step `TemporalEffectiveBatchNorm3d`
+  inputs and negative-input `LogTailedReLU` NaNs.
+- TD operators retain compact final-step state instead of full cumulative sequences.
+- Fixed PyTorch 2.6/2.7 FX conversion for dynamic reshape and PEP 604 annotations,
+  signed QCFS non-last-channel boundaries, and Qwen2 position/cache/calibration handling.
+- Fixed STBIF Triton half-integer state rounding to match Torch ties-to-even.
+- Fixed state advancement in time-last containers, stacked spiking RNN final
+  states/dropout and `OTTTSpikingVGG.drop_rate`.
+- Fixed uneven temporal checkpoint chunks, excessive chunk-count warnings,
+  deepcopy/spawn support and invalid local-rank handling.
+- Fixed retained autograd graphs in STDP learners and noncontiguous upstream
+  gradients in Triton IF/LIF/PLIF.
+- Fixed `LogTailedReLU.cuda_codes(dtype="half2")` compilation and piecewise gradients.
+- Fixed Tempotron outputs for singleton batches/features; simplified
+  GaussianTuning and Tempotron Torch execution.
+- Consolidated CuPy execution and cached generated kernels, avoiding repeated
+  wrapper construction and device-to-host token reads.
+- Experimental v3 packed/sparse SpikeLinear supports FP32/FP16/BF16 inputs,
+  FP32 accumulation and input-dtype output.
+- Triton `store_v_seq=False` retains final voltage only; PLIF/STBIF load scalar
+  parameters on-device without host synchronization.
+- Vision inference uses bounded forward-only pipeline scheduling; evaluation
+  timing excludes data loading/collation and supports untimed warmup.
+- `set_step_mode()` preserves single-step children of temporal containers;
+  DDP synchronizes buffers once per complete temporal window.
+- Fixed TP+FSDP2 BF16 BatchNorm, Qwen2 scale restoration and SpikeLM BF16 gradients.
+- Added SNN temporal-transform checkpointing with MCore selective `core_attn`
+  fallback; full MCore recomputation is never selected automatically.
+
+### Breaking changes and migration
+
+- Stdlib logging handlers and pytest `caplog` no longer capture package records;
+  use a Loguru sink and replace diagnostic `verbose` controls with logger configuration.
+- Replace removed dataset utilities `save_every_frame_of_an_entire_DVS_dataset()`,
+  `save_frames_to_npz_and_print()` and `fast_split_to_train_test_set()` with
+  `save_as_pic()`, `numpy.savez` and `split_to_train_test_set()`.
+- `GaussianTuning.encode(max_spike_time=0)` now yields an empty encoding window,
+  rather than substituting 100.
+- Removed neuron `backend="inductor"`; use Triton kernels or compile the Torch
+  model with `torch.compile` (FlexSN also supports `"hop"` in this release).
+- `to_functional_forward()` uses `(inputs, states, **kwargs) -> (outputs, updated_states)`;
+  inputs and outputs remain tuples even for one tensor.
+- Custom neurons overriding `neuronal_charge()`, `neuronal_fire()` or
+  `neuronal_reset()` must use `SimpleBaseNode`
+  or `single_step_functional_forward()`; replace `v_float_to_tensor()` with `materialize_states()`.
+- Functional state excludes `v_seq`, `i_seq` and `state_seqs`; regular forward
+  stores requested trajectories, and learners continue to compute through `step()`.
+- `MemoryModule` subclasses without forward semantics now raise `NotImplementedError`.
+- Replace `SurrogateFunctionBase.cuda_code()` with `cuda_codes(y, x, dtype)`,
+  using `"float"` or `"half2"`.
+- Removed `neuron_cupy`/`neuron_cupy_lite`; use functional CuPy APIs or
+  `backend="cupy"`, with custom kernels under `cuda_kernel.neuron_kernel.multi_step`.
+- `if_step_cupy` and `lif_step_cupy` accept dynamics, surrogate and `detach_reset`
+  arguments instead of caller-created forward/backward kernels.
+- Replace ANN2SNN `ActivationRule`, `HookFactory`, `ReLURule`, `ThresholdOptimizer`
+  and `NeuronFactory` extensions with `FXConversionRecipe` or
+  `RateCodingRecipe(neuron_factory=...)` scale-aware callables.
+- Replace `"transformer_spike_equivalent"` with `"transformer_td_equivalent"`;
+  remove the no-op `SpikeZIPQANNRecipe.strict` argument.
+- Distributed workloads replace Analyze/Plan/Apply, `SNNDistributedConfig`,
+  `SNNDistributedRuntime` and the generic registry; use Vision/LLM `TrainingConfig`
+  or root `tensor_parallel` primitives.
+- Replace `SGLangGenerationConfig`, `create_sglang_engine()` and `generate_sglang()`
+  with `SGLangEngineConfig`, `open_sglang_engine()` and native Engine requests.
+- Low-level `distributed.llm.generate(transformer_config, model_provider, ...)`
+  is now `generate_mcore(...)`; `generate(...)` takes `MCoreGenerationConfig` and `input_ids`.
+- Vision PP stage boundaries changed: older PP checkpoints cannot resume;
+  non-PP checkpoints are unaffected, and four-block Spikformer supports PP1/PP2, not PP4.
+- Move distributed Vision model imports to `activation_based.model`;
+  serialized old targets are migrated when loaded.
+- Single-step Vision training supports SEW-ResNet34; Spikformer and single-step
+  PP/memopt/Triton combinations are rejected.
+- Removed `mstdpet_linear_single_step(tau_trace=...)`; `MSTDPETLearner` owns eligibility updates.
+- Replace `SpikeSimEventEnergyProfiler`/`SpikeSimEventEnergyReport` with
+  `SpikeSimEnergyProfiler`/`SpikeSimEnergyReport`; obsolete memory-residency
+  interfaces and `SpikeSimEnergyProfiler.add_warnings()` are removed.
+- Use `MemoryHierarchyConfig()` and `dataclasses.replace()` instead of
+  `neuromc_like_v1()`/`copy()` or `preset_name`/`technology_nm` constructor fields.
+- `PrecisionConfig.from_any()` accepts `None`, a config, mode string or dictionary
+  with `mode`, `strictness`, `fp8_recipe` and `device`; replace `precision`,
+  `precision_strict`, `fp8_report` and attribute-style aliases.
+- Move `Float8TorchAOPolicy`'s `strict`/`fp8_recipe` and
+  `Float8TransformerEnginePolicy`'s `strict` into `PrecisionConfig` and
+  `prepare_model_for_precision()`; Transformer Engine retains `fp8_recipe`.
+- Replace `ensure_cleanup_tmp_python_files()` with caller-owned `tempfile` contexts,
+  and `torch_dtype_for_triton_compute_dtype()` with
+  `normalize_triton_compute_dtype_name()` or `resolve_triton_compute_dtype()`.
+- Replace `TritonNeuronForwardPlan`/`prepare_triton_neuron_forward_plan()` with
+  `TritonNeuronExecutionPlan`/`prepare_triton_neuron_execution_plan()`;
+  fields become `forward_compute_dtype`, `forward_compute_dtype_name` and
+  `forward_compute_tl_dtype`.
+- Remove `TritonNeuronExecutionPlan.matches()` and use current-argument preparation;
+  replace `multistep_{if,lif,plif}_mixed_precision_forward{,_with_plan}` with
+  `multistep_{if,lif,plif}_mp{,_with_plan}`.
+- Replace `supports_triton_fp8_e4m3fn()`/`supports_triton_fp8_e5m2()` with
+  `supports_triton_fp8_neuron_forward(...)` or the backward capability API;
+  `flexsn_kernel_registry_info()` is removed.
+- Removed Pydantic and `einops` dependencies; declare them directly if your project uses them.
 
 ## 2.0.0.dev0 - 2026-07-09
 
-This entry summarizes the user-visible changes since the previous PyPI stable release, `0.0.0.0.14` (`2941330`), through `2.0.0.dev0` (`b4f3b68`).
+Changes from `0.0.0.0.14` (`2941330`) through `2.0.0.dev0` (`b4f3b68`).
 
 ### Features
 
-#### ANN-to-SNN Conversion
+- `spikingjelly.activation_based.ann2snn`: recipe-based conversion with LTB,
+  STA-style Transformer and SpikeZIP QANN/Transformer experiments.
+- `spikingjelly.activation_based.neuron`: few-spike and activation-aware IF neurons
+  for ANN-to-SNN research.
+- `spikingjelly.activation_based.memopt`: training checkpointing and spike compression.
+- `spikingjelly.activation_based.precision`: shared precision policy configuration.
+- `spikingjelly.activation_based.distributed`: distributed training and DTensor utilities.
+- `spikingjelly.activation_based.op_counter`: operation counting and inference energy estimates.
 
-Module: `spikingjelly.activation_based.ann2snn`.
+### Improvements and fixes
 
-- Added a redesigned conversion subsystem with recipe-based workflows.
+- Adopted PEP 440 V2 versioning and raised requirements to Python `>=3.11` and `torch>=2.6.0`.
+- Reorganized visualization modules, the website, tutorials and API documentation.
+- Fixed neuron initialization/reset, spiking RNN state dtypes, CuPy/Triton
+  evaluation dispatch and dataset preprocessing.
+- Improved ANN2SNN calibration, validation, step modes, masks, downloads and module replacement.
 
-- Added conversion recipes and examples for LTB,
-  STA-style Transformer conversion, and SpikeZIP QANN/Transformer experiments.
+### Breaking changes and migration
 
-#### Few-Spike and Activation-Aware Neurons
-
-Modules: `spikingjelly.activation_based.neuron`
-
-- Added few-spike neuron for ann2snn research.
-- Added activation-aware IF neuron for ann2snn research.
-
-#### Memory Optimization
-
-Module: `spikingjelly.activation_based.memopt`.
-
-- Added the training memory optimization pipeline with gradient checkpointing and spike compression.
-
-#### Precision
-
-Module: `spikingjelly.activation_based.precision`.
-
-- Added a common precision policy interface for configuring precision behavior
-  without depending on backend-specific implementation details.
-
-#### Distributed Training
-
-Module: `spikingjelly.activation_based.distributed`.
-
-- Added distributed training and DTensor utilities for larger-scale SNN
-  experiments.
-
-#### Profiling and Energy Estimation
-
-Module: `spikingjelly.activation_based.op_counter`.
-
-- Added operation counting tools for profiling SNN models.
-- Added inference energy estimation tools.
-
-### Improvements
-
-- Updated the package version scheme from legacy `0.0.0.0.X` numbering to
-  PEP 440 compatible V2 versions.
-
-- Raised the runtime baseline to Python `>=3.11` and `torch>=2.6.0`.
-
-- Updated README and documentation pages for the V2 release policy,
-  pre-release installation, and pre-V2 dependency pinning.
-
-- Refactored `spikingjelly.visualizing` into focused submodules.
-
-- Refactored the official website.
-- Added broader tutorials and API documentation.
-- Reworked public API documentation and docstrings across the project.
-
-- Refined datasets, timing-based modules, exchange utilities, backend kernels,
-  model helpers, and training utilities across the V2 development line.
-
-- Added broader regression tests for V2.
-
-### Bug Fixes
-
-- Fixed neuron initialization edge cases.
-
-- Fixed reset-state handling edge cases.
-
-- Fixed spiking RNN hidden-state dtype handling.
-
-- Fixed CuPy and Triton backend dispatch issues for neuron evaluation paths.
-
-- Fixed dataset preprocessing edge cases.
-
-- Fixed publication metadata cleanup edge cases.
-
-- Hardened ANN-to-SNN conversion validation and calibration.
-
-- Hardened ANN-to-SNN step-mode, mask-handling, download, and module-replacement
-  paths.
-
-- Fixed documentation rendering, tutorial, and API navigation issues.
-
-### Breaking Changes and Notices
-
-- V2 starts a new compatibility generation. Projects that must remain on the
-  legacy release line should pin `spikingjelly<2`.
-
-- Some experimental or internal ANN2SNN conversion interfaces were refactored
-  around the V2 recipe and operator model.
-
-- Documentation structure and public API pages were reorganized; external links
-  to old generated API pages may need to be updated.
-
-- Before upgrading from `0.0.0.0.14`, review this changelog and the V2 README
-  installation notes.
-
-- Conservative projects should pin `spikingjelly<2` until they are ready to
-  validate V2 behavior.
-
-- To test published V2 pre-releases, install with
-  `pip install --pre spikingjelly`.
-
-- For source installs, follow the current README and ensure the selected
-  PyTorch build matches the target CPU/CUDA environment.
+- V2 starts a new compatibility generation; pin `spikingjelly<2` for legacy behavior.
+- ANN2SNN interfaces and documentation paths changed; review the V2 README before upgrading.
+- Install published prereleases with `pip install --pre spikingjelly`;
+  source installations require a PyTorch build matching the target CPU/CUDA environment.

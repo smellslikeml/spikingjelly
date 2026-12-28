@@ -3,7 +3,6 @@ from typing import Optional
 import torch
 
 from .. import functional, surrogate
-from ..functional.neuron import _lif_multi_step_triton_mp
 from .base_node import BaseNode, NonSpikingBaseNode, SimpleBaseNode
 
 
@@ -16,12 +15,12 @@ class SimpleLIFNode(SimpleBaseNode):
         tau: float,
         decay_input: bool,
         v_threshold: float = 1.0,
-        v_reset: float = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        v_reset: Optional[float] = 0.0,
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-    ):
-        """
+        step_mode: str = "s",
+    ) -> None:
+        r"""
         **API Language** - :ref:`中文 <SimpleLIFNode.__init__-cn>` | :ref:`English <SimpleLIFNode.__init__-en>`
 
         ----
@@ -32,6 +31,35 @@ class SimpleLIFNode(SimpleBaseNode):
 
         基于 :class:`SimpleBaseNode` 充电-放电-重置接口的纯 PyTorch LIF 实现。
 
+        当 ``v_reset`` 为 ``None`` 时（软重置），
+        充电方程中的 :math:`V_{reset}` 取 ``0``。
+
+        若 ``decay_input == True``：
+
+        .. math::
+            H[t] = V[t-1] + \frac{1}{\tau}(X[t] - (V[t-1] - V_{reset}))
+
+        若 ``decay_input == False``：
+
+        .. math::
+            H[t] = V[t-1] - \frac{1}{\tau}(V[t-1] - V_{reset}) + X[t]
+
+        :param tau: 膜电位时间常数（详见 :class:`LIFNode`）
+        :type tau: float
+        :param decay_input: 输入是否参与衰减（详见 :class:`LIFNode`）
+        :type decay_input: bool
+        :param v_threshold: 神经元的阈值电压（详见父类）
+        :type v_threshold: float
+        :param v_reset: 神经元的重置电压；为 ``None`` 时使用软重置，充电时膜电位向 0 衰减（详见父类）
+        :type v_reset: Optional[float]
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
+        :param detach_reset: 是否将 reset 过程的计算图分离
+        :type detach_reset: bool
+        :param step_mode: 步进模式，可为 ``"s"`` 或 ``"m"``
+        :type step_mode: str
+
         ----
 
         .. _SimpleLIFNode.__init__-en:
@@ -41,34 +69,34 @@ class SimpleLIFNode(SimpleBaseNode):
         A pure-PyTorch LIF implementation built on the charge-fire-reset interface
         of :class:`SimpleBaseNode`.
 
-        :param tau: 膜电位时间常数（详见父类 :class:`LIFNode`）
-        :type tau: float
-        :param decay_input: 输入是否参与衰减（详见父类）
-        :type decay_input: bool
-        :param v_threshold: 神经元的阈值电压（详见父类）
-        :type v_threshold: float
-        :param v_reset: 神经元的重置电压（详见父类）
-        :type v_reset: float
-        :param surrogate_function: 替代梯度函数（详见父类）
-        :type surrogate_function: surrogate.SurrogateFunctionBase
-        :param detach_reset: 是否将 reset 过程的计算图分离
-        :type detach_reset: bool
-        :param step_mode: 步进模式，可为 ``\"s\"`` 或 ``\"m\"``
-        :type step_mode: str
+        With soft reset (``v_reset=None``), the charge equation uses
+        :math:`V_{reset}=0`.
 
-        :param tau: Membrane time constant (see parent class :class:`LIFNode`)
+        If ``decay_input == True``:
+
+        .. math::
+            H[t] = V[t-1] + \frac{1}{\tau}(X[t] - (V[t-1] - V_{reset}))
+
+        If ``decay_input == False``:
+
+        .. math::
+            H[t] = V[t-1] - \frac{1}{\tau}(V[t-1] - V_{reset}) + X[t]
+
+        :param tau: Membrane time constant (see :class:`LIFNode`)
         :type tau: float
-        :param decay_input: Whether input participates in decay (see parent)
+        :param decay_input: Whether input participates in decay (see :class:`LIFNode`)
         :type decay_input: bool
         :param v_threshold: Threshold voltage of the neuron (see parent)
         :type v_threshold: float
-        :param v_reset: Reset voltage of the neuron (see parent)
-        :type v_reset: float
-        :param surrogate_function: Surrogate gradient function (see parent)
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param v_reset: Reset voltage of the neuron; ``None`` selects soft reset
+            and the charge decays toward 0 (see parent)
+        :type v_reset: Optional[float]
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
         :param detach_reset: Whether to detach reset graph in backward
         :type detach_reset: bool
-        :param step_mode: Step mode, either ``\"s\"`` or ``\"m\"``
+        :param step_mode: Step mode, either ``"s"`` or ``"m"``
         :type step_mode: str
         """
         super().__init__(
@@ -77,22 +105,11 @@ class SimpleLIFNode(SimpleBaseNode):
         self.tau = tau
         self.decay_input = decay_input
 
-    def neuronal_charge(self, x: torch.Tensor):
-        """
-        If ``decay_input == True``:
-
-            .. math::
-                H[t] = V[t-1] + \\frac{1}{\\tau}(X[t] - (V[t-1] - V_{reset}))
-
-        If ``decay_input == False``:
-
-            .. math::
-                H[t] = V[t-1] - \\frac{1}{\\tau}(V[t-1] - V_{reset}) + X[t]
-        """
+    def _charge(self, x, v):
+        reset = 0.0 if self.v_reset is None else self.v_reset
         if self.decay_input:
-            self.v = self.v + (self.v_reset - self.v + x) / self.tau
-        else:
-            self.v = self.v + (self.v_reset - self.v) / self.tau + x
+            return v + (reset - v + x) / self.tau
+        return v + (reset - v) / self.tau + x
 
 
 class LIFNode(BaseNode):
@@ -102,13 +119,12 @@ class LIFNode(BaseNode):
         decay_input: bool = True,
         v_threshold: float = 1.0,
         v_reset: Optional[float] = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
-    ):
-        """
+    ) -> None:
+        r"""
         **API Language** - :ref:`中文 <LIFNode.__init__-cn>` | :ref:`English <LIFNode.__init__-en>`
 
         ----
@@ -122,12 +138,12 @@ class LIFNode(BaseNode):
         若 ``decay_input == True``:
 
             .. math::
-                H[t] = V[t-1] + \\frac{1}{\\tau}(X[t] - (V[t-1] - V_{reset}))
+                H[t] = V[t-1] + \frac{1}{\tau}(X[t] - (V[t-1] - V_{reset}))
 
         若 ``decay_input == False``:
 
             .. math::
-                H[t] = V[t-1] - \\frac{1}{\\tau}(V[t-1] - V_{reset}) + X[t]
+                H[t] = V[t-1] - \frac{1}{\tau}(V[t-1] - V_{reset}) + X[t]
 
         :param tau: 膜电位时间常数
         :type tau: float
@@ -142,19 +158,15 @@ class LIFNode(BaseNode):
             如果设置为 ``None``，当神经元释放脉冲后，电压会被减去 ``v_threshold``
         :type v_reset: Optional[float]
 
-        :param surrogate_function: 反向传播时用来计算脉冲函数梯度的替代函数
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: 是否将 reset 过程的计算图分离
         :type detach_reset: bool
 
         :param step_mode: 步进模式，可以为 `'s'` (单步) 或 `'m'` (多步)
         :type step_mode: str
-
-        :param backend: 使用哪种后端。不同的 ``step_mode`` 可能会带有不同的后端。可以通过打印 ``self.supported_backends`` 查看当前
-            使用的步进模式支持的后端。该参数是显式执行后端选择：设置为 ``'torch'``、``'cupy'`` 或 ``'triton'`` 时，将分别使用
-            对应后端，不会隐式切换到其他后端。在支持的情况下，使用 ``'cupy'`` 或 ``'triton'`` 后端通常更快。
-        :type backend: str
 
         :param store_v_seq: 在使用 ``step_mode = 'm'`` 时，给与 ``shape = [T, N, *]`` 的输入后，是否保存中间过程的 ``shape = [T, N, *]``
             的各个时间步的电压值 ``self.v_seq`` 。设置为 ``False`` 时计算完成后只保留最后一个时刻的电压，即 ``shape = [N, *]`` 的 ``self.v`` 。
@@ -174,12 +186,12 @@ class LIFNode(BaseNode):
         If ``decay_input == True``:
 
             .. math::
-                H[t] = V[t-1] + \\frac{1}{\\tau}(X[t] - (V[t-1] - V_{reset}))
+                H[t] = V[t-1] + \frac{1}{\tau}(X[t] - (V[t-1] - V_{reset}))
 
         If ``decay_input == False``:
 
             .. math::
-                H[t] = V[t-1] - \\frac{1}{\\tau}(V[t-1] - V_{reset}) + X[t]
+                H[t] = V[t-1] - \frac{1}{\tau}(V[t-1] - V_{reset}) + X[t]
 
         :param tau: membrane time constant
         :type tau: float
@@ -194,20 +206,15 @@ class LIFNode(BaseNode):
             after firing a spike. If ``None``, the neuron's voltage will subtract ``v_threshold`` after firing a spike
         :type v_reset: Optional[float]
 
-        :param surrogate_function: the function for calculating surrogate gradients of the heaviside step function in backward
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: whether detach the computation graph of reset in backward
         :type detach_reset: bool
 
         :param step_mode: the step mode, which can be `s` (single-step) or `m` (multi-step)
         :type step_mode: str
-
-        :param backend: backend for this neurons layer. Different ``step_mode`` may support different backends. Users can
-            print ``self.supported_backends`` to check what backends are supported by the current ``step_mode``. This argument
-            is an explicit execution-backend choice: ``'torch'``, ``'cupy'``, and ``'triton'`` each use their own backend and
-            are not silently upgraded to another backend. If supported, ``'cupy'`` or ``'triton'`` is usually faster
-        :type backend: str
 
         :param store_v_seq: when using ``step_mode = 'm'`` and given input with ``shape = [T, N, *]``, this option controls
             whether storing the voltage at each time-step to ``self.v_seq`` with ``shape = [T, N, *]``. If set to ``False``,
@@ -224,38 +231,15 @@ class LIFNode(BaseNode):
             v_reset,
             surrogate_function,
             detach_reset,
-            step_mode,
-            backend,
-            store_v_seq,
+            step_mode=step_mode,
+            store_v_seq=store_v_seq,
         )
 
         self.tau = tau
         self.decay_input = decay_input
 
-    @property
-    def supported_backends(self):
-        if self.step_mode == "s":
-            return ("torch", "cupy")
-        elif self.step_mode == "m":
-            return ("torch", "cupy", "triton")
-        else:
-            raise ValueError(self.step_mode)
-
     def extra_repr(self):
         return super().extra_repr() + f", tau={self.tau}"
-
-    @staticmethod
-    def _requires_mixed_precision_triton(x_seq, precision):
-        native_compute = {
-            torch.float32: "fp32",
-            torch.float16: "fp16",
-            torch.bfloat16: "bf16",
-        }.get(x_seq.dtype)
-        return precision is not None and precision != (
-            x_seq.dtype,
-            native_compute,
-            native_compute,
-        )
 
     def single_step_functional_forward(
         self,
@@ -266,149 +250,41 @@ class LIFNode(BaseNode):
         x = inputs[0]
         v = states[0]
 
-        if self.backend == "torch":
-            surrogate_function = (
-                self.surrogate_function
-                if self.training
-                or not getattr(self.surrogate_function, "spiking", True)
-                else surrogate.heaviside
-            )
-            spike, v = functional.lif_step(
-                x,
-                v,
-                self.tau,
-                self.decay_input,
-                self.v_threshold,
-                self.v_reset,
-                surrogate_function,
-                self.detach_reset,
-            )
-        elif self.backend == "cupy":
-            spike, v = functional.lif_step_cupy(
-                x,
-                v,
-                self.tau,
-                self.decay_input,
-                self.v_threshold,
-                self.v_reset,
-                self.surrogate_function,
-                self.detach_reset,
-            )
-        else:
-            raise ValueError(self.backend)
+        spike, v = functional.lif_step(
+            x,
+            v,
+            self.tau,
+            self.decay_input,
+            self.v_threshold,
+            self.v_reset,
+            self.surrogate_function,
+            self.detach_reset,
+        )
         return (spike,), (v, *states[1:])
 
-    def multi_step_functional_forward(
-        self,
-        inputs: tuple[torch.Tensor, ...],
-        states: tuple[object, ...],
-        **kwargs: object,
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        x_seq = inputs[0]
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
         v = states[0]
-
-        if self.backend == "cupy":
-            spike_seq, v, _ = functional.lif_multi_step_cupy(
-                x_seq,
-                v,
-                self.tau,
-                self.decay_input,
-                self.v_threshold,
-                self.v_reset,
-                self.surrogate_function,
-                self.detach_reset,
-                False,
-            )
-        elif self.backend == "triton":
-            if not self.training and not getattr(
-                self.surrogate_function, "spiking", True
-            ):
-                raise NotImplementedError(
-                    "Triton backend only supports spiking surrogate functions. "
-                    "Use backend='torch' for non-spiking surrogate functions."
-                )
-            precision = self._triton_precision
-            use_mixed_precision = self._requires_mixed_precision_triton(
-                x_seq, precision
-            )
-            function = (
-                _lif_multi_step_triton_mp
-                if use_mixed_precision
-                else functional.lif_multi_step_triton
-            )
-            spike_seq, v, _ = function(
-                x_seq,
-                v,
-                self.tau,
-                self.decay_input,
-                self.v_threshold,
-                self.v_reset,
-                self.surrogate_function,
-                self.detach_reset,
-                False,
-                *((precision,) if use_mixed_precision else ()),
-            )
-        elif self.backend == "torch":
-            return super().multi_step_functional_forward(inputs, states, **kwargs)
-        else:
-            raise ValueError(self.backend)
-
-        return (spike_seq,), (v,)
-
-    def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
-        if not self.store_v_seq or self.backend == "torch":
-            return super().multi_step_forward(x_seq, *args, **kwargs)
-
-        states = self.materialize_states(
-            (x_seq, *args), tuple(self._memories.values()), "m"
+        spikes, v, trace = functional.lif_multi_step(
+            inputs[0],
+            v,
+            self.tau,
+            self.decay_input,
+            self.v_threshold,
+            self.v_reset,
+            self.surrogate_function,
+            self.detach_reset,
+            store_v_seq,
+            neuron_storage=None
+            if self._neuron_precision is None
+            else self._neuron_precision[0],
+            neuron_fwd="fp32"
+            if self._neuron_precision is None
+            else self._neuron_precision[1],
+            neuron_bwd="fp32"
+            if self._neuron_precision is None
+            else self._neuron_precision[2],
         )
-        v = states[0]
-        if self.backend == "cupy":
-            spike_seq, v, v_seq = functional.lif_multi_step_cupy(
-                x_seq,
-                v,
-                self.tau,
-                self.decay_input,
-                self.v_threshold,
-                self.v_reset,
-                self.surrogate_function,
-                self.detach_reset,
-                True,
-            )
-        elif self.backend == "triton":
-            if not self.training and not getattr(
-                self.surrogate_function, "spiking", True
-            ):
-                raise NotImplementedError(
-                    "Triton backend only supports spiking surrogate functions. "
-                    "Use backend='torch' for non-spiking surrogate functions."
-                )
-            precision = self._triton_precision
-            use_mixed_precision = self._requires_mixed_precision_triton(
-                x_seq, precision
-            )
-            function = (
-                _lif_multi_step_triton_mp
-                if use_mixed_precision
-                else functional.lif_multi_step_triton
-            )
-            spike_seq, v, v_seq = function(
-                x_seq,
-                v,
-                self.tau,
-                self.decay_input,
-                self.v_threshold,
-                self.v_reset,
-                self.surrogate_function,
-                self.detach_reset,
-                True,
-                *((precision,) if use_mixed_precision else ()),
-            )
-        else:
-            raise ValueError(self.backend)
-        self.v = v
-        self.v_seq = v_seq
-        return spike_seq
+        return (spikes,), (v, *states[1:]), trace
 
 
 class NonSpikingLIFNode(NonSpikingBaseNode):

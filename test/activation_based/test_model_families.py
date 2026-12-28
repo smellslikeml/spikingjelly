@@ -1,5 +1,6 @@
 import copy
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -8,18 +9,19 @@ from spikingjelly.activation_based import (
     base,
     functional,
     layer,
-    model,
     neuron,
     surrogate,
 )
 from spikingjelly.activation_based.model.masnn import MASNN, AttMSResNet
-from spikingjelly.activation_based.model.maxformer import MaxFormer
+from spikingjelly.activation_based.model.maxformer import MaxFormer, maxformer_cifar
 from spikingjelly.activation_based.model.ms_resnet import MaxResNet, MSResNet
 from spikingjelly.activation_based.model.qkformer import QKFormer
+from spikingjelly.activation_based.model.spike_dhs import SpikeDHS
 from spikingjelly.activation_based.model.spike_driven_transformer import (
     SpikeDrivenTransformer,
 )
 from spikingjelly.activation_based.model.spikformer import Spikformer
+from spikingjelly.activation_based.model import spiking_vggws_ottt
 
 
 def _train_step(model):
@@ -28,28 +30,6 @@ def _train_step(model):
     assert output.shape == (2, 5)
     output.mean().backward()
     assert any(parameter.grad is not None for parameter in model.parameters())
-
-
-def test_model_package_exports_new_models_and_builders():
-    expected = {
-        "AttMSResNet",
-        "MASNN",
-        "MSResNet",
-        "MaxFormer",
-        "MaxResNet",
-        "QKFormer",
-        "SpikeDrivenTransformer",
-        "att_ms_resnet18",
-        "masnn_dvs128_gesture",
-        "max_resnet18",
-        "maxformer_10_384",
-        "ms_resnet18",
-        "ms_resnet34",
-        "qkformer_10_384",
-        "sdt_8_384",
-    }
-
-    assert expected <= set(model.__all__)
 
 
 def test_spike_driven_self_attention_preserves_feature_shape():
@@ -122,6 +102,41 @@ def test_maxformer_tiny_forward_and_backward():
     _train_step(model)
 
 
+def test_maxformer_cifar_preserves_resolution_and_paper_neurons():
+    model = maxformer_cifar(T=2, num_classes=100)
+    assert sum(p.numel() for p in model.parameters()) == 6602932
+    assert tuple(map(len, (model.stage1, model.stage2, model.stage3))) == (1, 1, 2)
+    assert model.stage3[0].attn.num_heads == 8
+    assert model.stage3[0].attn.attn_lif.v_threshold == 0.5
+    assert all(
+        n.detach_reset for n in model.modules() if isinstance(n, neuron.BaseNode)
+    )
+    with torch.no_grad():
+        stem = model.patch_embed1(torch.randn(2, 2, 3, 32, 32))
+    assert stem.shape == (2, 2, 96, 32, 32)
+
+
+def test_maxformer_cifar_attention_output_and_gradient():
+    model = MaxFormer(T=2, embed_dims=32, depths=(1, 1, 1), cifar=True)
+    attention = model.stage3[0].attn.double()
+    reference = copy.deepcopy(attention)
+    x = torch.randn(2, 2, 32, 5, dtype=torch.float64, requires_grad=True)
+    y = x.detach().clone().requires_grad_()
+    actual = attention(x)
+    q, k, v = reference.qkv_lif(reference.qkv(reference.input_lif(y))).chunk(3, 2)
+    q, k, v = [z.reshape(2, 2, 8, 4, 5) for z in (q, k, v)]
+    expected = (v @ k.transpose(-1, -2)) @ q * 0.125
+    expected = reference.proj(reference.attn_lif(expected.reshape(2, 2, 32, 5)))
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+    actual.square().sum().backward()
+    expected.square().sum().backward()
+    torch.testing.assert_close(x.grad, y.grad, rtol=1e-10, atol=1e-12)
+    for p, q in zip(attention.parameters(), reference.parameters()):
+        torch.testing.assert_close(p.grad, q.grad, rtol=1e-10, atol=1e-12)
+    functional.reset_net(attention)
+    torch.testing.assert_close(attention(x.detach()), actual.detach(), rtol=0, atol=0)
+
+
 def test_spike_driven_transformer_tiny_forward_and_backward():
     model = SpikeDrivenTransformer(
         T=2,
@@ -172,6 +187,7 @@ def test_spike_driven_transformer_tiny_forward_and_backward():
             embed_dims=32,
             depths=(1, 1, 1),
         ),
+        partial(MaxFormer, embed_dims=32, depths=(1, 1, 1), cifar=True),
         partial(
             QKFormer,
             embed_dims=32,
@@ -367,9 +383,7 @@ def test_masnn_models_accept_a_custom_spiking_neuron():
     _train_step(resnet)
 
 
-def test_masnn_custom_spiking_neuron_receives_the_model_backend(monkeypatch):
-    monkeypatch.setattr(base, "check_backend_library", lambda _backend: None)
-
+def test_masnn_custom_spiking_neuron_uses_automatic_dispatch():
     net = MASNN(
         T=4,
         in_channels=2,
@@ -380,7 +394,6 @@ def test_masnn_custom_spiking_neuron_receives_the_model_backend(monkeypatch):
         fc_hidden=12,
         reduction_t=2,
         reduction_c=4,
-        backend="cupy",
         spiking_neuron=neuron.IFNode,
     )
     resnet = AttMSResNet(
@@ -391,7 +404,6 @@ def test_masnn_custom_spiking_neuron_receives_the_model_backend(monkeypatch):
         stem_kernel_size=3,
         stem_stride=1,
         reduction_c=4,
-        backend="cupy",
         spiking_neuron=neuron.IFNode,
     )
 
@@ -399,7 +411,7 @@ def test_masnn_custom_spiking_neuron_receives_the_model_backend(monkeypatch):
         cells = [m for m in built.modules() if isinstance(m, neuron.BaseNode)]
         assert cells
         assert all(isinstance(cell, neuron.IFNode) for cell in cells)
-        assert {cell.backend for cell in cells} == {"cupy"}
+        assert all(not hasattr(cell, "backend") for cell in cells)
 
 
 def test_masnn_keyword_arguments_override_the_paper_neuron():
@@ -420,3 +432,31 @@ def test_masnn_keyword_arguments_override_the_paper_neuron():
     assert isinstance(cell, neuron.LIFNode)
     assert cell.v_threshold == 0.9
     assert cell.tau == 10.0 / 7.0
+
+
+@pytest.mark.parametrize("depth", [11, 13, 16, 19])
+def test_weight_standardized_ottt_vgg_factory_shapes(depth):
+    with torch.device("meta"):
+        net = getattr(spiking_vggws_ottt, f"ottt_spiking_vgg{depth}_ws")(num_classes=10)
+        output = net(torch.randn(2, 3, 32, 32))
+    assert output.shape == (2, 10)
+    assert isinstance(net.classifier[2], layer.WSLinear)
+
+
+def test_spike_dhs_get_params_separates_batch_norm_parameters():
+    args = SimpleNamespace(
+        fea_step=3, fea_num_layers=8, fea_block_multiplier=3, fea_filter_multiplier=48
+    )
+    feature = SpikeDHS(init_channels=3, args=args).feature
+
+    bn_params, non_bn_params = feature.get_params()
+
+    names = {id(p): name for name, p in feature.named_parameters()}
+
+    def is_bn(p):
+        return "bn" in names[id(p)] or "downsample.1" in names[id(p)]
+
+    assert len(bn_params) + len(non_bn_params) == len(names)
+    assert bn_params and non_bn_params
+    assert all(is_bn(p) for p in bn_params)
+    assert not any(is_bn(p) for p in non_bn_params)

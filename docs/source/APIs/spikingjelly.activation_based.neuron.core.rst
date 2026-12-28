@@ -14,7 +14,7 @@ SpikingJelly 的 **核心神经元模块** 提供了规范神经元抽象。
 ----
 
 SpikingJelly's **core neuron modules** provide canonical and stable neuron abstractions.
-These neurons represent widely accepted models in SNN (SNN) literature and are designed to serve as
+These neurons represent widely accepted models in the SNN literature and are designed to serve as
 fundamental building blocks for both research and practical applications.
 
 The main criteria for inclusion in this category are:
@@ -40,7 +40,6 @@ Integrate-and-fire (IF) Neurons
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: supported_backends
 
 Leaky Integrate-and-fire (LIF) Neurons
 ------------------------------------------------
@@ -49,7 +48,6 @@ Leaky Integrate-and-fire (LIF) Neurons
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: supported_backends
 
 Parametric Leaky Integrate-and-fire (PLIF) Neurons
 ----------------------------------------------------------
@@ -58,7 +56,7 @@ Parametric Leaky Integrate-and-fire (PLIF) Neurons
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: supported_backends, extra_repr
+   :exclude-members: extra_repr
 
 Parallel Spiking Neuron Family
 --------------------------------------------
@@ -67,13 +65,19 @@ Parallel Spiking Neuron Family
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: supported_backends, extra_repr
+   :exclude-members: extra_repr
 
 FlexSN
 -------------
+
+FlexSN uses Torch on CPU. Multi-step CUDA calls use fused Triton kernels when
+both the core and input dtype are supported. Unsupported input dtypes such as
+``torch.float64`` and cores that cannot be fused use Torch/HOP.
+The constructor has no backend parameter.
+
 
 .. automodule:: spikingjelly.activation_based.neuron.flexsn
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: supported_backends, extra_repr, store_state_seqs
+   :exclude-members: extra_repr, store_state_seqs

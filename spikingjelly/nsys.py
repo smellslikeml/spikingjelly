@@ -222,7 +222,7 @@ def step(
         must use matching phase, index and world_size to identify a logical step.
         ``None`` makes no completeness claim.
     :type world_size: Optional[int]
-    :return: An NVTX range usable with ``with``.
+    :return: An NVTX range for use in a ``with`` statement.
     :rtype: Iterator[None]
     :raises ValueError: If the index, phase, rank, or world_size is invalid.
     """
@@ -358,7 +358,6 @@ def module_ranges(model: nn.Module, output: Path) -> Iterator[None]:
                             "module": module_name,
                             "type": type(_module).__name__,
                             "step_mode": str(getattr(_module, "step_mode", "")) or None,
-                            "backend": str(getattr(_module, "backend", "")) or None,
                             "event": "input",
                             "value": _tensor_metadata(inputs),
                         }

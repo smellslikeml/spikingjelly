@@ -5,15 +5,34 @@ Author: `fangwei123456 <https://github.com/fangwei123456>`_
 
 中文版： :doc:`../cn/monitor`
 
-:class:`spikingjelly.activation_based.monitor` has defined some commonly used monitors, with which the users can record \
-the data that they are interested in. Now let us try these monitors.
+:mod:`spikingjelly.activation_based.monitor` provides monitors for outputs, inputs, state, and gradients. You will first record spikes from a small multi-step network, then record membrane voltage and gradients.
 
 
 Usage
 -------------------------------------------
-All monitors have similar usage. Let us take :class:`spikingjelly.activation_based.monitor.OutputMonitor` as the example.
+Start with :class:`spikingjelly.activation_based.monitor.OutputMonitor`. The other monitors use the same controls for enabling, indexing, and clearing records.
 
-Firstly, let us build a simple single-step network. To avoid no spikes, we set all weights to be positive:
+Build a small multi-step network and make its weights positive so that the neurons fire more readily:
+
+.. code-block:: python
+
+    import torch
+    import torch.nn as nn
+    from spikingjelly.activation_based import monitor, neuron, functional, layer
+
+    net = nn.Sequential(
+        layer.Linear(8, 4),
+        neuron.IFNode(),
+        layer.Linear(4, 2),
+        neuron.IFNode()
+    )
+
+    for param in net.parameters():
+        param.data.abs_()
+
+    functional.set_step_mode(net, 'm')
+
+``OutputMonitor`` records outputs of modules matching ``instance``. Use it to record the spikes from every ``neuron.IFNode``:
 
 .. code-block:: python
 
@@ -25,13 +44,13 @@ Firstly, let us build a simple single-step network. To avoid no spikes, we set a
         with torch.no_grad():
             net(x_seq)
 
-The recorded data will be stored in ``.records`` whose type is ``list``. The data are recorded by the order in how they are created:
+The recorded data will be stored in ``.records`` whose type is ``list``. Records follow the order in which outputs are produced:
 
 .. code-block:: python
 
     print(f'spike_seq_monitor.records=\n{spike_seq_monitor.records}')
 
-The outputs are:
+One run may produce:
 
 .. code-block:: shell
 
@@ -57,19 +76,6 @@ We can also use the index to get the ``i``-th data:
 
     print(f'spike_seq_monitor[0]={spike_seq_monitor[0]}')
 
-The outputs are:
-
-.. code-block:: shell
-
-    spike_seq_monitor[0]=tensor([[[0., 0., 0., 0.]],
-
-            [[1., 1., 1., 1.]],
-
-            [[0., 0., 0., 0.]],
-
-            [[1., 1., 1., 1.]]])
-    
-
 The names of monitored layers are stored in ``.monitored_layers``:
 
 .. code-block:: python
@@ -77,19 +83,19 @@ The names of monitored layers are stored in ``.monitored_layers``:
     print(f'net={net}')
     print(f'spike_seq_monitor.monitored_layers={spike_seq_monitor.monitored_layers}')
 
-The outputs are:
+The output is:
 
 .. code-block:: shell
 
     net=Sequential(
     (0): Linear(in_features=8, out_features=4, bias=True)
     (1): IFNode(
-        v_threshold=1.0, v_reset=0.0, detach_reset=False, step_mode=m, backend=torch
+        v_threshold=1.0, v_reset=0.0, detach_reset=False, step_mode=m
         (surrogate_function): Sigmoid(alpha=4.0, spiking=True)
     )
     (2): Linear(in_features=4, out_features=2, bias=True)
     (3): IFNode(
-        v_threshold=1.0, v_reset=0.0, detach_reset=False, step_mode=m, backend=torch
+        v_threshold=1.0, v_reset=0.0, detach_reset=False, step_mode=m
         (surrogate_function): Sigmoid(alpha=4.0, spiking=True)
     )
     )
@@ -101,19 +107,6 @@ We can also use the name as the index to get the recorded data of the layer, whi
 
     print(f"spike_seq_monitor['1']={spike_seq_monitor['1']}")
 
-The outputs are:
-
-.. code-block:: shell
-
-    spike_seq_monitor['1']=[tensor([[[0., 0., 0., 0.]],
-
-        [[1., 1., 1., 1.]],
-
-        [[0., 0., 0., 0.]],
-
-        [[1., 1., 1., 1.]]])]
-
-
 We can call ``.clear_recorded_data()`` to clear the recorded data:
 
 .. code-block:: python
@@ -122,29 +115,18 @@ We can call ``.clear_recorded_data()`` to clear the recorded data:
     print(f'spike_seq_monitor.records={spike_seq_monitor.records}')
     print(f"spike_seq_monitor['1']={spike_seq_monitor['1']}")
 
-The outputs are:
+The output is:
 
 .. code-block:: shell
 
     spike_seq_monitor.records=[]
     spike_seq_monitor['1']=[]
 
-Leaving the context removes the hooks but preserves ``records`` for inspection.
-For a monitor created without ``with``, call ``close()`` when it is no longer
-needed:
-
-.. code-block:: python
-
-    spike_seq_monitor.close()
-
-``disable()`` only pauses recording and keeps the hooks so that ``enable()`` can
-resume it. ``close()`` permanently removes the hooks. Deleting a monitor variable
-is not a substitute for ``close()`` because a hook on a live module can still
-reference the monitor.
+Leaving the context removes the hooks but preserves ``records`` for inspection. If you create a monitor without ``with``, call ``close()`` when recording is finished. ``disable()`` pauses recording while keeping the hooks, so ``enable()`` can resume it. ``close()`` removes the hooks permanently. Deleting the variable alone may leave hooks registered on live modules.
 
 
 :class:`OutputMonitor <spikingjelly.activation_based.monitor.OutputMonitor>` can also process the data when recording, which is implemented by ``function_on_output``. \
-The default value of ``function_on_output`` is ``lambda x: x``, which means record the origin data. If we want to record the firing rates, we can define the \
+The default value of ``function_on_output`` is ``lambda x: x``, which means record the original data. If we want to record the firing rates, we can define the \
 function of calculating the firing rates:
 
 .. code-block:: python
@@ -164,6 +146,7 @@ Then, we can set this function as ``function_on_output`` to get a firing rates m
 .. code-block:: python
 
     with torch.no_grad():
+        functional.reset_net(net)
         fr_monitor.disable()
         net(x_seq)
         functional.reset_net(net)
@@ -175,7 +158,7 @@ Then, we can set this function as ``function_on_output`` to get a firing rates m
         functional.reset_net(net)
         fr_monitor.close()
 
-The outputs are:
+One run may produce:
 
 .. code-block:: shell
 
@@ -184,13 +167,13 @@ The outputs are:
     after call fr_monitor.enable(), fr_monitor.records=
     [tensor([0.0000, 1.0000, 0.5000, 1.0000]), tensor([0., 1., 0., 1.])]
 
-Record Attributes
+Record attributes
 -------------------------------------------
 
 To record the attributes of some modules, e.g., the membrane potential, we can use :class:`spikingjelly.activation_based.monitor.AttributeMonitor`.
 
 ``store_v_seq: bool = False`` is the default arg in ``__init__`` of spiking neurons, which means only ``v`` at the last time-step will be stored, \
-and ``v_seq`` at each time-step will not be sotred. To record all :math:`V[t]`, we set  ``store_v_seq = True``:
+and ``v_seq`` at each time-step will not be stored. To record all :math:`V[t]`, we set  ``store_v_seq = True``:
 
 .. code-block:: python
 
@@ -209,7 +192,7 @@ Then, we use :class:`spikingjelly.activation_based.monitor.AttributeMonitor` to 
         functional.reset_net(net)
         v_seq_monitor.close()
 
-The outputs are:
+One run may produce:
 
 .. code-block:: shell
 
@@ -234,17 +217,21 @@ Neurons wrapped in :class:`LinearRecurrentContainer <spikingjelly.activation_bas
 called once per time-step, so a monitor on such a neuron records ``T`` times during one multi-step forward. With \
 ``store_v_seq = True`` the voltage of every step is appended to ``v_seq`` until ``functional.reset_net(net)``, so the \
 neuron's last record, e.g. ``v_seq_monitor[name][-1]``, holds the complete ``[T, N, *]`` sequence, while its ``T`` per-step \
-``OutputMonitor`` records can be combined with ``torch.stack(spike_seq_monitor[name])``. Because every per-step record of the \
+``OutputMonitor`` records can be combined with ``torch.stack(spike_seq_monitor[name])``.
+
+Because every per-step record of the \
 wrapped neuron is a growing snapshot of ``v_seq``, keeping all ``T`` records costs :math:`O(T^2)` memory and holds each \
 snapshot's autograd graph when gradients are enabled. To record only the current step's voltage, use \
 ``monitor.AttributeMonitor('v_seq', pre_forward=False, net=recurrent, instance=neuron.IFNode, function_on_attribute=lambda v_seq: v_seq[-1].clone())``, \
-where ``recurrent`` is the container module, and rebuild the sequence with ``torch.stack(v_seq_monitor[name])``, or call \
-``v_seq_monitor.clear_recorded_data()`` between forwards. The ``.clone()`` matters: ``v_seq[-1]`` alone is a view that keeps \
+where ``recurrent`` is the container module, and rebuild the sequence with ``torch.stack(v_seq_monitor[name])``. \
+To drop the data recorded by the previous forward, call ``v_seq_monitor.clear_recorded_data()`` between forwards.
+
+The ``.clone()`` matters: ``v_seq[-1]`` alone is a view that keeps \
 the whole snapshot alive, so cloning it (or ``v_seq[-1].detach().clone()`` when gradients are not needed) is what makes the \
 retained memory :math:`O(T)`. The monitor is scoped to the container because passing the whole \
 network would also apply the lambda to unwrapped multi-step neurons and collapse their ``[T, N, *]`` ``v_seq`` to the last step.
 
-Record Inputs
+Record inputs
 -------------------------------------------
 To record inputs, we can use :class:`spikingjelly.activation_based.monitor.InputMonitor`, which is similar to :class:`spikingjelly.activation_based.monitor.OutputMonitor`:
 
@@ -262,7 +249,7 @@ pre-forward value must remain unchanged.
         functional.reset_net(net)
         input_monitor.close()
 
-The outputs are:
+One run may produce:
 
 .. code-block:: shell
 
@@ -281,9 +268,15 @@ The outputs are:
 
             [[0.4966, 0.6030]]])]
 
-Record the Input Gradients :math:`\frac{\partial L}{\partial Y}`
+.. _record-the-output-gradients-frac-partial-l-partial-y:
+
+Record the output gradients
 --------------------------------------------------------------------------------------
-We can use :class:`spikingjelly.activation_based.monitor.GradOutputMonitor` to record the input gradients :math:`\frac{\partial L}{\partial S}` of each module:
+
+:class:`spikingjelly.activation_based.monitor.GradOutputMonitor` records the gradient
+:math:`\frac{\partial L}{\partial Y}` of the loss :math:`L` with respect to a module's
+output :math:`Y`. For a spiking neuron, the output is the spike :math:`S`, so the
+monitor records :math:`\frac{\partial L}{\partial S}`.
 
 .. code-block:: python
 
@@ -293,9 +286,9 @@ We can use :class:`spikingjelly.activation_based.monitor.GradOutputMonitor` to r
     functional.reset_net(net)
     spike_seq_grad_monitor.close()
 
-The outputs are:
+One run may produce:
 
-.. code-block:: python
+.. code-block:: text
 
     spike_seq_grad_monitor.records=
     [tensor([[[1., 1.]],
@@ -312,13 +305,18 @@ The outputs are:
 
             [[ 0.3704,  0.4747,  0.2201,  0.0596]]])]
 
-Note that the input gradients of the last layer's output spikes are all ``1`` because we use ``.sum().backward()``.
+Note that the output gradients of the last layer's output spikes are all ``1`` because we use ``.sum().backward()``.
 
-Record the Output Gradients :math:`\frac{\partial L}{\partial X}`
+.. _record-the-input-gradients-frac-partial-l-partial-x:
+
+Record the input gradients
 --------------------------------------------------------------------------------------
-We can use :class:`spikingjelly.activation_based.monitor.GradInputMonitor` to record the output gradients :math:`\frac{\partial L}{\partial X}` of each module.
 
-Let us build a deep SNN, tune ``alpha`` for surrogate functions, and compare the effect:
+:class:`spikingjelly.activation_based.monitor.GradInputMonitor` records the gradient
+:math:`\frac{\partial L}{\partial X}` of the loss :math:`L` with respect to a module's
+input :math:`X`.
+
+Build a deeper SNN, change the surrogate function's ``alpha``, and compare the input-gradient magnitudes:
 
 .. code-block:: python
 
@@ -357,7 +355,7 @@ Let us build a deep SNN, tune ``alpha`` for surrogate functions, and compare the
     input_grad_monitor.close()
 
 
-The outputs are:
+One run may produce:
 
 .. code-block:: shell
 
@@ -377,25 +375,22 @@ The outputs are:
     [tensor(4.3944), tensor(2.4396), tensor(0.8996), tensor(0.4376), tensor(0.0640), tensor(0.0122), tensor(0.0053), tensor(0.0016), tensor(0.0013), tensor(0.0005)]
 
 
-GPU Utilization Sampling
+GPU utilization sampling
 -------------------------------------------
-:class:`spikingjelly.activation_based.monitor.GPUMonitor` periodically samples
-whole-device utilization and memory through ``nvidia-smi``. It includes other
-processes using the same GPU and does not replace the model-level profilers in
-:mod:`spikingjelly.activation_based.profiler`. Always stop and join its thread:
+:class:`spikingjelly.activation_based.monitor.GPUMonitor` periodically samples whole-device utilization and memory through ``nvidia-smi``. The samples include other processes on the same GPU. Use :mod:`spikingjelly.activation_based.profiler` for model-level analysis. Put your training loop in the ``try`` block, then stop and join the monitor thread:
 
 .. code-block:: python
 
     gpu_monitor = monitor.GPUMonitor(interval=10)
     try:
-        train()
+        ...  # Run the training loop here.
     finally:
         gpu_monitor.stop()
         gpu_monitor.join()
 
-Reduce Memory Consumption
+Reduce memory consumption
 -------------------------------------------
-If we need to record huge amounts of data and the data are spikes, we can use some methods to reduce memory consumption.
+For large spike recordings, detach the graph or compress the data before storing each record.
 
 When gradients are enabled, the default identity recording function can retain
 the forward autograd graph. If gradients through the records are not required,
@@ -403,152 +398,51 @@ detach at record time:
 
 .. code-block:: python
 
-    spike_seq_monitor = monitor.OutputMonitor(
+    with monitor.OutputMonitor(
         net, neuron.IFNode, function_on_output=torch.Tensor.detach
+    ) as spike_seq_monitor:
+        with torch.no_grad():
+            net(x_seq)
+
+Bit-packing spike records
+-------------------------------------------
+
+Spike tensors contain only 0 and 1, but floating-point storage uses more memory
+than necessary. ``functional.bit_spike_compress`` packs eight values into one
+``uint8`` byte, and ``functional.bit_spike_decompress`` restores the original
+shape and dtype:
+
+.. code-block:: python
+
+    import torch
+    from spikingjelly.activation_based import functional
+
+    spike = torch.randint(0, 2, (4, 2, 8), dtype=torch.float32)
+    packed = functional.bit_spike_compress(spike)
+    recovered = functional.bit_spike_decompress(
+        packed, tuple(spike.shape), spike.dtype
     )
+    assert torch.equal(spike, recovered)
 
-Although spike tensors only contain 0 and 1, they are still stored in float format. We can convert them to bool to reduce memory consumption. But it still uses 1/4, rather than 1/32 of the original memory consumption because bool in C++ requires 8 bits, rather than 1 bit: 
-
-.. code-block:: python
-
-    import torch
-
-    def tensor_memory(x: torch.Tensor):
-        return x.element_size() * x.numel()
-
-    N = 1 << 10
-    spike = torch.randint(0, 2, [N]).float()
-
-    print('float32 size =', tensor_memory(spike))
-    print('torch.bool size =', tensor_memory(spike.to(torch.bool)))
-
-The outputs are:
-
-.. code-block:: shell
-
-    float32 size = 4096
-    torch.bool size = 1024
-
-
-:class:`spikingjelly.activation_based.cuda_kernel.tensor_cache` provides functions to compress a float32/float16 tensor to an uint8 tensor, whose each element saves 8 spikes. This uint8 tensor can be regarded as a "true bool" tensor. Here is an example:
+The monitor can pack each recorded output. Keep the original shape and dtype with
+the packed record so it can be restored later:
 
 .. code-block:: python
 
-    import torch
+    with monitor.OutputMonitor(
+        net,
+        neuron.IFNode,
+        function_on_output=lambda value: (
+            functional.bit_spike_compress(value.detach()),
+            tuple(value.shape),
+            value.dtype,
+        ),
+    ) as spike_monitor:
+        with torch.no_grad():
+            net(x_seq)
 
-    def tensor_memory(x: torch.Tensor):
-        return x.element_size() * x.numel()
+    packed, shape, dtype = spike_monitor.records[0]
+    spike = functional.bit_spike_decompress(packed, shape, dtype)
 
-    N = 1 << 10
-    spike = torch.randint(0, 2, [N]).float()
-
-    print('float32 size =', tensor_memory(spike))
-    print('torch.bool size =', tensor_memory(spike.to(torch.bool)))
-
-    from spikingjelly.activation_based.cuda_kernel import tensor_cache
-
-    spike_b, s_dtype, s_shape, s_padding = tensor_cache.float_spike_to_bool(spike)
-
-
-    print('bool size =', tensor_memory(spike_b))
-
-    spike_recover = tensor_cache.bool_spike_to_float(spike_b, s_dtype, s_shape, s_padding)
-
-    print('spike == spike_recover?', torch.equal(spike, spike_recover))
-
-The outputs are:
-
-.. code-block:: shell
-
-    float32 size = 4096
-    torch.bool size = 1024
-    bool size = 128
-    spike == spike_recover? True
-
-
-To compress recorded data with monitors, we can add the compress function in custom functions of the monitor:
-
-.. code-block:: python
-
-    spike_seq_monitor = monitor.OutputMonitor(net, neuron.IFNode, function_on_output=tensor_cache.float_spike_to_bool)
-
-When we visit the data, we need to decompress them:
-
-.. code-block:: python
-
-    for item in spike_seq_monitor.records:
-        print(tensor_cache.bool_spike_to_float(*item))
-
-
-For sparse spikes, we can also use ``zlib`` for advanced compression. Here is an example of compressing spikes with a firing rate of 0.2:
-
-.. code-block:: python
-
-    import torch
-    import zlib
-    from spikingjelly.activation_based.cuda_kernel import tensor_cache
-
-    def tensor_memory(x: torch.Tensor):
-        return x.element_size() * x.numel()
-
-    N = 1 << 20
-    spike = (torch.rand([N]) > 0.8).float()
-
-    spike_b, s_dtype, s_shape, s_padding = tensor_cache.float_spike_to_bool(spike)
-
-    arr = spike_b.numpy()
-
-    compressed_arr = zlib.compress(arr.tobytes())
-
-    print("compressed ratio:", len(compressed_arr) / arr.nbytes * tensor_memory(spike_b) / tensor_memory(spike))
-
-The outputs are:
-
-.. code-block:: shell
-
-    compressed ratio: 0.024264097213745117
-
-Here is a complete example:
-
-.. code-block:: python
-
-    import torch
-    import torch.nn as nn
-    import zlib
-    import numpy as np
-    from spikingjelly.activation_based import monitor, neuron, functional, layer
-    from spikingjelly.activation_based.cuda_kernel import tensor_cache
-
-    def compress(spike: torch.Tensor):
-        spike_b, s_dtype, s_shape, s_padding = tensor_cache.float_spike_to_bool(spike)
-        spike_cb = zlib.compress(spike_b.cpu().numpy().tobytes())
-        return spike_cb, s_dtype, s_shape, s_padding
-
-    def decompress(spike_cb, s_dtype, s_shape, s_padding):
-        spike_b = torch.frombuffer(zlib.decompress(spike_cb), dtype=torch.uint8)
-        return tensor_cache.bool_spike_to_float(spike_b, s_dtype, s_shape, s_padding)
-
-    net = nn.Sequential(
-        layer.Linear(8, 4),
-        neuron.IFNode(),
-        layer.Linear(4, 2),
-        neuron.IFNode()
-    )
-
-    for param in net.parameters():
-        param.data.abs_()
-
-    functional.set_step_mode(net, 'm')
-
-    spike_seq_monitor = monitor.OutputMonitor(net, neuron.IFNode, function_on_output=compress)
-    T = 4
-    N = 1
-    x_seq = torch.rand([T, N, 8])
-
-    with torch.no_grad():
-        net(x_seq)
-
-    for item in spike_seq_monitor.records:
-        print(decompress(*item))
-
-Note that ``zlib`` only works on the CPU. If the original data are on GPU, then moving data will slow down the running speed.
+Packing supports CPU and CUDA inputs. For sparse data that need further
+compression, move the packed bytes to CPU before using a general-purpose codec.

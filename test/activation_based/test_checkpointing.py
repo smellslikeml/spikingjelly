@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from spikingjelly.activation_based import memopt, neuron
+from spikingjelly.activation_based import base, memopt, neuron
 
 
 @pytest.mark.parametrize(
@@ -103,7 +103,7 @@ def test_checkpoint_module_preserves_names_state_dict_and_parameter_identity():
 
 
 def test_checkpoint_module_commits_neuron_state_once():
-    module = neuron.LIFNode(step_mode="m", backend="torch")
+    module = neuron.LIFNode(step_mode="m")
     reference = copy.deepcopy(module)
     wrapped = memopt.checkpoint_module(module)
 
@@ -112,9 +112,165 @@ def test_checkpoint_module_commits_neuron_state_once():
     assert torch.equal(module.v, reference.v)
 
 
+@pytest.mark.parametrize("with_buffer", [False, True])
+def test_checkpoint_chunks_reuse_first_queued_tensor(with_buffer):
+    class FirstProduct(base.MemoryModule):
+        def forward(self, x):
+            if not self.history:
+                self.history.append(x[0])
+            product = x * self.history[0]
+            return product * self.scale if self.scale is not None else product
+
+    module = FirstProduct()
+    module.register_memory("history", base.TensorQueue())
+    module.register_buffer("scale", torch.tensor(2.0) if with_buffer else None)
+    wrapped = memopt.checkpoint_module(module, chunks=3)
+    x = torch.arange(1.0, 8.0, requires_grad=True)
+    expected = x * x[0] * (2 if with_buffer else 1)
+    output = wrapped(x)
+    committed = module.history
+    torch.testing.assert_close(output, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(output.sum(), x), torch.autograd.grad(expected.sum(), x)
+    )
+    assert module.history is committed and len(committed) == 1
+    torch.testing.assert_close(module.history[0], x[0])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("update_buffer,chunks", [(False, 1), (False, 3), (True, 1)])
+def test_checkpoint_module_preserves_nonleaf_buffer_sources(
+    device, update_buffer, chunks
+):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    class DerivedBuffer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor(0.7, device=device))
+            scale = self.weight * 2.0 if update_buffer else self.weight.sigmoid()
+            self.register_buffer("scale", scale)
+            self.register_buffer("alias", self.scale)
+
+        def forward(self, x):
+            output = x * (self.scale + self.alias)
+            if update_buffer:
+                self.scale.add_(0.1)
+            return output
+
+    module = DerivedBuffer()
+    reference = DerivedBuffer()
+    original = module.scale
+    original_value = original.detach().clone()
+    x = torch.randn(3, 2, device=device, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    actual = memopt.checkpoint_module(module, chunks=chunks)(x)
+    expected = reference(x_ref)
+    torch.testing.assert_close(actual, expected)
+    (actual.sum() + module.scale.sum()).backward()
+    (expected.sum() + reference.scale.sum()).backward()
+    torch.testing.assert_close(x.grad, x_ref.grad)
+    torch.testing.assert_close(module.weight.grad, reference.weight.grad)
+    torch.testing.assert_close(module.scale, reference.scale)
+    torch.testing.assert_close(original, original_value)
+    assert module.scale is module.alias
+
+
+def _flexsn_core(x, v):
+    h = 0.5 * v + x
+    spike = torch.sigmoid(h)
+    return spike, h * (1.0 - spike)
+
+
+def _parameterized_flexsn_core(x, v, threshold):
+    h = 0.5 * v + x
+    spike = torch.sigmoid(h - threshold)
+    return spike, h * (1.0 - spike)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "step_mode,depth,static_kind,shared,chunks",
+    [
+        ("s", 1, "none", False, 1),
+        ("s", 1, "parameter", False, 1),
+        ("m", 1, "none", False, 3),
+        ("m", 2, "parameter", False, 1),
+        ("m", 2, "parameter", True, 3),
+        ("m", 2, "buffer", False, 3),
+        ("m", 2, "differentiable_buffer", False, 3),
+    ],
+)
+def test_checkpoint_module_flexsn_preserves_states_and_gradients(
+    device, step_mode, depth, static_kind, shared, chunks
+):
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA required")
+        pytest.importorskip("triton")
+    torch.manual_seed(813)
+    nodes = []
+    for index in range(depth):
+        if static_kind == "none":
+            static = ()
+            core = _flexsn_core
+        else:
+            tensor = torch.tensor(0.7 + 0.2 * index, device=device)
+            if static_kind == "parameter":
+                tensor = nn.Parameter(tensor)
+            elif static_kind == "differentiable_buffer":
+                tensor.requires_grad_()
+            static = nodes[0].static_inputs if shared and nodes else (tensor,)
+            core = _parameterized_flexsn_core
+        nodes.append(neuron.FlexSN(core, 1, static, step_mode=step_mode))
+    module = nodes[0] if depth == 1 else nn.Sequential(*nodes)
+    reference = copy.deepcopy(module)
+    reference_nodes = [reference] if depth == 1 else list(reference)
+    initial_states = []
+    for node, ref in zip(nodes, reference_nodes):
+        initial = torch.randn(2, 3, device=device, requires_grad=True)
+        ref_initial = initial.detach().clone().requires_grad_()
+        node.states = (initial,)
+        ref.states = (ref_initial,)
+        initial_states.append((initial, ref_initial))
+    x = torch.randn((2, 3) if step_mode == "s" else (5, 2, 3), device=device)
+    _compare_module(reference, memopt.checkpoint_module(module, chunks=chunks), x)
+    if device == "cuda" and step_mode == "m":
+        assert all(node._triton_handle is not None for node in nodes)
+    for node, ref in zip(nodes, reference_nodes):
+        torch.testing.assert_close(node.states[0], ref.states[0])
+    for initial, ref_initial in initial_states:
+        torch.testing.assert_close(initial.grad, ref_initial.grad)
+    for parameter, ref_parameter in zip(module.parameters(), reference.parameters()):
+        torch.testing.assert_close(parameter.grad, ref_parameter.grad)
+    for buffer, ref_buffer in zip(module.buffers(), reference.buffers()):
+        if buffer.requires_grad:
+            torch.testing.assert_close(buffer.grad, ref_buffer.grad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_checkpoint_module_flexsn_cold_tracing_preserves_dropout_rng():
+    pytest.importorskip("triton")
+    module = nn.Sequential(neuron.FlexSN(_flexsn_core, 1), nn.Dropout(0.5))
+    reference = copy.deepcopy(module)
+    x = torch.randn(5, 2, 3, device="cuda", requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    torch.manual_seed(813)
+    expected = reference(x_ref)
+    torch.manual_seed(813)
+    actual = memopt.checkpoint_module(module)(x)
+    torch.testing.assert_close(actual, expected)
+    expected.sum().backward()
+    actual.sum().backward()
+    torch.testing.assert_close(x.grad, x_ref.grad)
+    assert module[0]._triton_handle is not None
+
+
 def test_checkpoint_module_commits_batch_norm_buffers_once():
     module = nn.BatchNorm1d(3)
     reference = copy.deepcopy(module)
+    buffers = tuple(module.buffers())
     wrapped = memopt.checkpoint_module(module)
 
     _compare_module(reference, wrapped, torch.randn(5, 3))
@@ -122,6 +278,7 @@ def test_checkpoint_module_commits_batch_norm_buffers_once():
     assert module.num_batches_tracked.item() == 1
     assert torch.equal(module.running_mean, reference.running_mean)
     assert torch.equal(module.running_var, reference.running_var)
+    assert all(a is b for a, b in zip(buffers, module.buffers(), strict=True))
 
 
 def test_checkpoint_module_uses_buffers_registered_after_wrapping():
@@ -179,6 +336,32 @@ def test_temporal_chunks_require_matching_input_lengths():
     wrapped = memopt.checkpoint_module(Add(), chunks=2, chunked_args=(0, 1))
     with pytest.raises(ValueError, match="same temporal length"):
         wrapped(torch.randn(4, 2), torch.randn(3, 2))
+
+
+@pytest.mark.parametrize("with_buffer", [False, True])
+def test_checkpoint_preserves_output_hooks_and_gradients(with_buffer):
+    module = nn.Sequential(neuron.IFNode(store_v_seq=True))
+    if with_buffer:
+        module.register_buffer("unused", torch.tensor(0.0))
+    module[0].register_forward_hook(lambda m, args, out: out * 2)
+    reference = copy.deepcopy(module)
+    x = torch.tensor([1.125, 0.625], requires_grad=True)
+    expected = reference(x)
+    actual = memopt.checkpoint_module(module)(x)
+    torch.testing.assert_close(actual, expected)
+    committed = module[0].v
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), x), torch.autograd.grad(expected.sum(), x)
+    )
+    assert module[0].v is committed
+    torch.testing.assert_close(committed, reference[0].v)
+
+
+def test_checkpoint_rejects_shared_state_before_execution():
+    node = neuron.IFNode()
+    net = nn.Sequential(nn.Sequential(neuron.IFNode()), node, node)
+    with pytest.raises(ValueError, match="1.*2.*share"):
+        memopt.checkpoint_module(net)
 
 
 def test_checkpoint_module_compiles_with_compression():

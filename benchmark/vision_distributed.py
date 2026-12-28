@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sys
 
 import torch
 from torch.utils.data import Dataset, Subset
@@ -15,6 +16,7 @@ from spikingjelly.activation_based.model.spikformer import (
     SpikformerConfig,
 )
 from spikingjelly.activation_based.precision import PrecisionConfig
+from spikingjelly.logger import logger
 
 
 class _SyntheticImages(Dataset):
@@ -121,14 +123,14 @@ def _parse_args() -> argparse.Namespace:
         default="auto",
     )
     parser.add_argument(
-        "--triton-storage",
+        "--neuron-storage",
         choices=("fp32", "fp16", "bf16", "float8_e4m3fn", "float8_e5m2"),
     )
     parser.add_argument(
-        "--triton-fwd", choices=("fp32", "fp16", "bf16", "fp8"), default="fp32"
+        "--neuron-fwd", choices=("fp32", "fp16", "bf16", "fp8"), default="fp32"
     )
     parser.add_argument(
-        "--triton-bwd", choices=("fp32", "fp16", "bf16", "fp8"), default="fp32"
+        "--neuron-bwd", choices=("fp32", "fp16", "bf16", "fp8"), default="fp32"
     )
     parser.add_argument("--time-steps", type=int, default=4)
     parser.add_argument("--step-mode", choices=("s", "m"), default="m")
@@ -182,7 +184,6 @@ def main() -> None:
             time_steps=args.time_steps,
             num_classes=classes,
             step_mode=args.step_mode,
-            neuron_backend="triton",
         )
     elif args.model == "sew-resnet34":
         model = SEWResNet34Config(
@@ -242,9 +243,9 @@ def main() -> None:
         precision=PrecisionConfig(
             mode=args.precision,
             fp8_recipe=args.fp8_recipe,
-            triton_storage=args.triton_storage,
-            triton_fwd=args.triton_fwd,
-            triton_bwd=args.triton_bwd,
+            neuron_storage=args.neuron_storage,
+            neuron_fwd=args.neuron_fwd,
+            neuron_bwd=args.neuron_bwd,
         ),
         execution_mode=args.execution_mode,
         cuda_graph_warmup_steps=args.cuda_graph_warmup_steps,
@@ -255,6 +256,9 @@ def main() -> None:
         checkpoint_interval=args.checkpoint_interval,
         resume=args.resume,
     )
+    logger.remove()
+    logger.add(sys.stderr, format="{message}", level="INFO")
+    logger.enable("spikingjelly")
     metrics = vision.train_classification(config)
     if int(os.environ.get("RANK", "0")) == 0:
         print(json.dumps(metrics, sort_keys=True))

@@ -52,11 +52,27 @@ We highly suggest contributors to use [uv](https://docs.astral.sh/uv/) for envir
 5. Install SpikingJelly according to our `pyproject.toml`: `uv pip install --editable . --group dev` .
 
     - This will install SpikingJelly in **editable mode**, which means you can make changes to the code and they will be reflected in your environment immediately.
+    - The root `ops/` directory is installed as `spikingjelly._ops`. Install this
+      checkout in editable mode before running source scripts; `PYTHONPATH` alone
+      does not install that mapping. Use an environment bound to this checkout
+      when switching worktrees.
     - All dependencies will be installed automatically.
     - The argument `--group dev` installs all development and doc tools (e.g. sphinx).
     - To install optional dependencies, use the syntax `uv pip install --editable ".[triton]"`. See the `project.optional-dependencies` table in `pyproject.toml` for a list of optional dependencies.
 
 6. Activate the virtual environment: `source .venv/bin/activate` .
+
+The default editable install does not build the native CUDA extensions, even on
+a machine with an NVIDIA GPU. Native CUDA layout tests skip cases whose extension
+has not been built.
+
+To develop native CUDA operators or run their tests, prepare CUDA-enabled Torch,
+a matching CUDA Toolkit, and a C++ compiler. Then run
+`SJ_BUILD_NATIVE_CUDA=1 uv pip install --no-build-isolation -e .` from this
+checkout. Explicit builds fail if prerequisites are missing. Editable installs do
+not recompile `.cu` or headers automatically; repeat this command after changing
+them. User installation and post-build checks are in the
+[installation guide](https://spikingjelly.readthedocs.io/zh_CN/latest/tutorials/en/install.html).
 
 You may want to directly sync your virtual environment through `uv sync --extra ...` . However, we discourage this because it locks your PyTorch version.
 
@@ -64,10 +80,18 @@ You may want to directly sync your virtual environment through `uv sync --extra 
 
 New code should be readable, **well-documented**, and maintainable. Public APIs should include clear docstrings. Please follow the docstring style of other modules in SpikingJelly.
 
-In SpikingJelly's own code, `StepModule` is normally an atomic step-mode leaf:
-networks, blocks, and attention compositions remain plain `nn.Module` objects.
-Explicit step-mode containers and modules that own temporal state and dispatch
-are exceptions. This rule does not restrict user-defined modules.
+Use `nn.Module` for ordinary composition. `StepModule` and `MemoryModule` can
+nest. Assign `module.step_mode` locally or call `functional.set_step_mode`
+for a network. Containers that schedule their children declare
+`_set_step_mode_visits_children = False` on the class.
+
+Each concrete `MemoryModule` must implement explicit transitions for its
+supported modes. Keep the flat state order fixed after construction. In a
+composite, pass child states explicitly and return them in registration order.
+Implement `single_step_forward` and `multi_step_forward` for the modes the
+composite supports. Do not use `base.to_functional_forward`
+inside a transition. It replays a network's ordinary forward, including hooks.
+Test replay from the same state, continuation and gradients.
 
 Before committing, run `uv format --preview-features format` and
 `uvx ruff check .` at the project root.
@@ -118,7 +142,7 @@ We welcome improvements to [documentation and tutorials](https://spikingjelly.re
 
 You may want to build the docs locally to preview your changes. Follow these steps:
 
-1. Prepare a Python virtual environment (through conda, uv, etc.). Install the required dependencies listed in `docs/requirements.txt`.
+1. Prepare a Python virtual environment (through conda, uv, etc.). From the repository root, install the dependencies listed in `docs/requirements.txt` (this also installs SpikingJelly itself in editable mode).
 2. Go into the `docs` directory, and build the docs:
 
     ```bash
@@ -127,3 +151,7 @@ You may want to build the docs locally to preview your changes. Follow these ste
     ```
 
 3. A new directory `docs/build` will then be available. Open `docs/build/html/index.html` in your browser to preview the docs.
+
+For a PDF, run `make latexpdf` from `docs`. This also requires ImageMagick with
+SVG support, Chinese fonts, and a TeX installation with XeLaTeX, `ctex`,
+`latexmk`, and `xindy`.

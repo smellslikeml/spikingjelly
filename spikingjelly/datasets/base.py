@@ -35,6 +35,15 @@ def _load_events(file_name: Union[str, Path]) -> Union[dict, np.ndarray]:
         return {key: events[key] for key in events.files}
 
 
+def _custom_frames_root(cfg: "NeuromorphicDatasetConfig") -> Path:
+    name = cfg.custom_integrated_frames_dir_name
+    if name is None:
+        name = cfg.custom_integrate_function.__name__
+        if os.name == "nt" and name == "<lambda>":
+            name = "lambda"
+    return cfg.root / name
+
+
 @dataclass(frozen=True)
 class NeuromorphicDatasetConfig:
     """
@@ -48,7 +57,7 @@ class NeuromorphicDatasetConfig:
 
     神经形态数据集的配置容器。
 
-    该数据类封装了所有用户指定的选项，用于控制神经形态数据集的准备、处理和加载方式。它是**不可变的**，并且在**初始化时进行验证**。
+    该数据类封装了所有用户指定的选项，用于控制神经形态数据集的准备、处理和加载方式。这些选项在初始化时验证，之后不可更改。
 
     ----
 
@@ -185,6 +194,9 @@ class NeuromorphicDatasetBuilder(abc.ABC):
 
         该目录存储由构建器定义的预处理步骤的输出。
 
+        :return: 处理后的数据集的根目录。
+        :rtype: Path
+
         ----
 
         .. _NeuromorphicDatasetBuilder.processed_root-en:
@@ -195,7 +207,8 @@ class NeuromorphicDatasetBuilder(abc.ABC):
 
         This directory stores the output of the preprocessing step defined by
         the builder.
-        :return: 处理后的数据集的根目录
+
+        :return: Root directory of the processed dataset.
         :rtype: Path
         """
 
@@ -656,10 +669,7 @@ class FrameCustomIntegrateBuilder(NeuromorphicDatasetBuilder):
 
     @property
     def processed_root(self) -> Path:
-        custom_dir_name = self.cfg.custom_integrated_frames_dir_name
-        if custom_dir_name is None:
-            custom_dir_name = self.cfg.custom_integrate_function.__name__
-        return self.cfg.root / custom_dir_name
+        return _custom_frames_root(self.cfg)
 
     def get_loader(self) -> Callable:
         return utils.load_npz_frames
@@ -747,7 +757,8 @@ class NeuromorphicDatasetFolder(DatasetFolder):
         :type custom_integrate_function: Optional[Callable]
 
         :param custom_integrated_frames_dir_name: 用于保存通过 ``custom_integrate_function`` 积分帧的目录名称。
-            如果 ``None``，则设置为 ``custom_integrate_function.__name__``
+            如果为 ``None``，则使用 ``custom_integrate_function.__name__``；Windows 上的 lambda 使用 ``lambda``。
+            不同函数应使用不同的目录名，以免复用错误的缓存。
         :type custom_integrated_frames_dir_name: Optional[str]
 
         :param transform: 一个函数/转换器，接收样本并返回转换后的版本。例如图像的 ``transforms.RandomCrop``。
@@ -834,7 +845,9 @@ class NeuromorphicDatasetFolder(DatasetFolder):
 
         :param custom_integrated_frames_dir_name: The name of directory for
             saving the frames integrating by ``custom_integrate_function``.
-            If ``None``, it will be set to ``custom_integrate_function.__name__``
+            If ``None``, use ``custom_integrate_function.__name__``; a lambda uses
+            ``lambda`` on Windows. Use distinct names for different functions to
+            avoid reusing the wrong cache.
         :type custom_integrated_frames_dir_name: Optional[str]
 
         :param transform: a function/transform that takes in a sample and
@@ -1055,7 +1068,7 @@ class NeuromorphicDatasetFolder(DatasetFolder):
 
         根据配置创建数据集构建器。
 
-        构建器定义了**如何将原始数据集转换为最终处理后的数据集**。根据 ``data_type`` 和相关参数选择特定的构建器。
+        构建器定义了从原始数据集到处理后数据集的转换步骤。根据 ``data_type`` 和相关参数选择特定的构建器。
 
         :return: 数据集构建器实例。
         :rtype: :class:`NeuromorphicDatasetBuilder`

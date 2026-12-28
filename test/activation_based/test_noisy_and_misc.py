@@ -1,9 +1,9 @@
-from types import SimpleNamespace
+import copy
 
 import pytest
 import torch
 
-from spikingjelly.activation_based import functional, layer, quantize
+from spikingjelly.activation_based import functional, layer, neuron, quantize
 from spikingjelly.activation_based.functional.misc import (
     delay,
     first_spike_index,
@@ -11,6 +11,11 @@ from spikingjelly.activation_based.functional.misc import (
 )
 from spikingjelly.activation_based.layer.container import StepModeContainer
 from spikingjelly.activation_based.layer.dropout import Dropout
+from spikingjelly.activation_based.neuron.inter_layer_connection import (
+    ILCCUBALIFNode,
+    ILCIFNode,
+    ILCLIFNode,
+)
 from spikingjelly.activation_based.neuron.lif_variants import (
     CUBALIFNode,
     GatedLIFNode,
@@ -21,7 +26,6 @@ from spikingjelly.activation_based.neuron.noisy import (
     NoisyILCCUBALIFNode,
     NoisyNonSpikingIFNode,
 )
-from spikingjelly.activation_based.examples.noisy_san.noisy_san import NoisySpikeMLP
 
 
 def test_loaded_zero_noise_uses_the_same_cubalif_dynamics_as_evaluation():
@@ -31,46 +35,6 @@ def test_loaded_zero_noise_uses_the_same_cubalif_dynamics_as_evaluation():
     x = torch.randn(4, 2, 3)
 
     torch.testing.assert_close(training_node(x.clone()), evaluation_node(x.clone()))
-
-
-def test_noisy_spike_mlp_controls_only_noisy_nodes():
-    model = NoisySpikeMLP(2, 1, 2, [4], spike_ts=2, beta=0, sigma_init=0.5)
-    model.reset_noise(1)
-
-    assert model.get_colored_noise_length() == 12
-
-
-def test_dqn_agent_preprocesses_states_before_selecting_actions():
-    pytest.importorskip("gym")
-    from spikingjelly.activation_based.examples.dsqn.ptan.agent import DQNAgent
-
-    model = torch.nn.Identity()
-    model.model_name = "dqn"
-    agent = DQNAgent(
-        model,
-        action_selector=lambda scores: scores.argmax(axis=1),
-        device="cpu",
-        preprocessor=lambda states: torch.tensor(states),
-    )
-
-    actions, agent_states = agent([[0.0, 1.0]], [None])
-
-    assert actions.tolist() == [1]
-    assert agent_states == [None]
-
-
-def test_dqn_batch_unpack_supports_numpy_two():
-    from spikingjelly.activation_based.examples.dsqn.utils.common import unpack_batch
-
-    states, actions, rewards, dones, next_states = unpack_batch(
-        [SimpleNamespace(state=[[1, 2]], action=0, reward=1.0, last_state=[[3, 4]])]
-    )
-
-    assert states.tolist() == [[[1, 2]]]
-    assert next_states.tolist() == [[[3, 4]]]
-    assert actions.tolist() == [0]
-    assert rewards.tolist() == [1.0]
-    assert dones.tolist() == [0]
 
 
 def test_zero_recurrent_connection_reduces_ilc_node_to_cubalif_node():
@@ -109,6 +73,34 @@ def test_ilc_recurrence_does_not_modify_input_sequence():
     assert torch.equal(x, original)
 
 
+@pytest.mark.parametrize("node_type", [ILCIFNode, ILCLIFNode, ILCCUBALIFNode])
+def test_ilc_node_recurrence_does_not_modify_input_sequence(node_type):
+    node = node_type(act_dim=1, dec_pop_dim=1, v_threshold=0.5)
+    with torch.no_grad():
+        node.conn.weight.fill_(2.0)
+        node.conn.bias.zero_()
+    x = torch.tensor([[[1.0]], [[0.0]]])
+    original = x.clone()
+
+    torch.testing.assert_close(node(x), torch.ones_like(x))
+    assert torch.equal(x, original)
+    torch.testing.assert_close(node(x), torch.ones_like(x))
+
+
+@pytest.mark.parametrize("node_type", [ILCIFNode, ILCLIFNode, ILCCUBALIFNode])
+def test_ilc_node_accepts_a_differentiable_leaf_input(node_type):
+    node = node_type(act_dim=2, dec_pop_dim=3)
+    x = torch.rand(4, 5, 6, requires_grad=True)
+
+    expected = node(x.detach().clone())
+    actual = node(x)
+    actual.sum().backward()
+
+    torch.testing.assert_close(actual, expected)
+    assert x.grad is not None
+    assert torch.isfinite(x.grad).all()
+
+
 def test_nonspiking_max_abs_decode_selects_the_largest_magnitude_membrane():
     node = NoisyNonSpikingIFNode(
         num_node=1, is_training=False, T=3, decode="max-abs-mem"
@@ -116,6 +108,44 @@ def test_nonspiking_max_abs_decode_selects_the_largest_magnitude_membrane():
     x = torch.tensor([[[-2.0]], [[3.0]], [[-5.0]]])
 
     torch.testing.assert_close(node(x), torch.tensor([[-4.0]]))
+
+
+def test_nonspiking_last_mem_decode_returns_the_last_membrane_potential():
+    x = torch.randn(4, 2, 3)
+
+    lif = neuron.NonSpikingLIFNode(tau=2.0, decode="last-mem")
+    sequence = neuron.NonSpikingLIFNode(tau=2.0, decode=None)(x)
+    torch.testing.assert_close(lif(x), sequence[-1])
+
+    noisy = NoisyNonSpikingIFNode(num_node=3, is_training=False, T=4, decode="last-mem")
+    noisy_sequence = NoisyNonSpikingIFNode(
+        num_node=3, is_training=False, T=4, decode=None
+    )(x)
+    torch.testing.assert_close(noisy(x), noisy_sequence[-1])
+
+
+def test_nonspiking_none_decode_returns_the_whole_membrane_potential_sequence():
+    x = torch.randn(4, 2, 3)
+
+    for node in (
+        neuron.NonSpikingLIFNode(tau=2.0, decode=None),
+        NoisyNonSpikingIFNode(num_node=3, is_training=False, T=4, decode=None),
+    ):
+        out = node(x)
+        assert isinstance(out, list) and len(out) == 4
+
+
+@pytest.mark.parametrize(
+    "make_node",
+    [
+        lambda decode: neuron.NonSpikingLIFNode(tau=2.0, decode=decode),
+        lambda decode: NoisyNonSpikingIFNode(num_node=3, T=4, decode=decode),
+    ],
+)
+@pytest.mark.parametrize("decode", ["last_mem", "last-me"])
+def test_nonspiking_unknown_decode_raises(make_node, decode):
+    with pytest.raises(ValueError, match="decode must be None or one of"):
+        make_node(decode)
 
 
 def test_neuron_parameters_keep_float32_when_default_dtype_changes():
@@ -142,6 +172,64 @@ def test_gated_lif_output_and_state_follow_the_input_dtype(dtype):
 
     assert out.dtype == dtype
     assert node.v.dtype == dtype
+
+
+@pytest.mark.parametrize("steps", [0, 2, 4])
+def test_gated_lif_rejects_a_sequence_length_different_from_t(steps):
+    node = GatedLIFNode(T=3, inplane=2)
+    x_seq = torch.rand(steps, 2, 2)
+    pattern = f"T=3.*{steps}"
+
+    with pytest.raises(ValueError, match=pattern):
+        node(x_seq)
+    with pytest.raises(ValueError, match=pattern):
+        node.functional_forward((x_seq,), (0.0, 0.0))
+    with pytest.raises(ValueError, match=pattern):
+        node.multi_step_functional_forward((x_seq,), (torch.zeros(2, 2), 0.0))
+
+
+@pytest.mark.parametrize("node_type", [NoisyCUBALIFNode, NoisyNonSpikingIFNode])
+@pytest.mark.parametrize("steps", [0, 3])
+def test_noisy_nodes_reject_sequences_shorter_than_t(node_type, steps):
+    node = node_type(num_node=3, is_training=False, T=4)
+
+    with pytest.raises(ValueError, match=f"T=4.*{steps}"):
+        node(torch.randn(steps, 2, 3))
+
+
+@pytest.mark.parametrize("spatial_shape", [(), (5,)])
+@pytest.mark.parametrize("channel_wise", [False, True])
+def test_gated_lif_layout_matches_image_sequence_values_and_gradients(
+    spatial_shape, channel_wise
+):
+    node = GatedLIFNode(T=3, inplane=4 if channel_wise else None)
+    image_node = copy.deepcopy(node)
+    x = torch.randn(
+        3,
+        2,
+        4,
+        *spatial_shape,
+        dtype=torch.float32,
+        generator=torch.Generator().manual_seed(0),
+    ).requires_grad_()
+    # The image path represents the same independent neurons.
+    image_x = x.detach().reshape(3, 2, 4, -1, 1).clone().requires_grad_()
+
+    result = node(x)
+    reference = image_node(image_x)
+
+    assert result.shape == x.shape
+    assert node.v.shape == node.u.shape == x.shape[1:]
+    torch.testing.assert_close(result, reference.reshape_as(x))
+    torch.testing.assert_close(node.v, image_node.v.reshape_as(node.v))
+    torch.testing.assert_close(node.u, image_node.u.reshape_as(node.u))
+
+    (result.square().mean() + node.v.square().mean()).backward()
+    (reference.square().mean() + image_node.v.square().mean()).backward()
+    torch.testing.assert_close(x.grad, image_x.grad.reshape_as(x))
+    for parameter, image_parameter in zip(node.parameters(), image_node.parameters()):
+        assert parameter.grad is not None
+        torch.testing.assert_close(parameter.grad, image_parameter.grad)
 
 
 def test_vectorized_misc_helpers_preserve_values_and_gradients():
@@ -330,6 +418,19 @@ def test_quantizers_keep_their_straight_through_gradients():
     )
     (step_output.sum() + bit_output.sum()).backward()
     torch.testing.assert_close(x.grad, torch.tensor([1.0, 2.0, 2.0, 1.0]))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_clamp_by_linear_maps_constant_input_to_zero(dtype):
+    x = torch.full((3,), 256.0, dtype=dtype)
+    assert torch.equal(quantize.clamp_by_linear(x), torch.zeros_like(x))
+
+
+def test_clamp_by_linear_does_not_overflow_small_integers():
+    x = torch.tensor([-128, 0, 127], dtype=torch.int8)
+    torch.testing.assert_close(
+        quantize.clamp_by_linear(x, eps=1.0), torch.tensor([0.0, 0.5, 255 / 256])
+    )
 
 
 def test_multi_level_spike_count_quantizer_uses_windowed_gradient():

@@ -5,7 +5,6 @@ import torch
 import torch.nn as nn
 
 from .. import functional, surrogate
-from ..functional.neuron import _plif_multi_step_triton_mp
 from .base_node import BaseNode
 
 
@@ -19,12 +18,11 @@ class ParametricLIFNode(BaseNode):
         decay_input: bool = True,
         v_threshold: float = 1.0,
         v_reset: Optional[float] = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
-    ):
+    ) -> None:
         """
         **API Language** - :ref:`中文 <ParametricLIFNode.__init__-cn>` | :ref:`English <ParametricLIFNode.__init__-en>`
 
@@ -61,19 +59,15 @@ class ParametricLIFNode(BaseNode):
             如果设置为 ``None``，当神经元释放脉冲后，电压会被减去 ``v_threshold``
         :type v_reset: Optional[float]
 
-        :param surrogate_function: 反向传播时用来计算脉冲函数梯度的替代函数
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: 是否将 reset 过程的计算图分离
         :type detach_reset: bool
 
         :param step_mode: 步进模式，可以为 `'s'` (单步) 或 `'m'` (多步)
         :type step_mode: str
-
-        :param backend: 使用哪种后端。不同的 ``step_mode`` 可能会带有不同的后端。可以通过打印 ``self.supported_backends`` 查看当前
-            使用的步进模式支持的后端。该参数是显式执行后端选择：设置为 ``'torch'``、``'cupy'`` 或 ``'triton'`` 时，将分别使用
-            对应后端，不会隐式切换到其他后端。在支持的情况下，使用 ``'cupy'`` 或 ``'triton'`` 后端通常更快。
-        :type backend: str
 
         :param store_v_seq: 在使用 ``step_mode = 'm'`` 时，给与 ``shape = [T, N, *]`` 的输入后，是否保存中间过程的 ``shape = [T, N, *]``
             的各个时间步的电压值 ``self.v_seq`` 。设置为 ``False`` 时计算完成后只保留最后一个时刻的电压，即 ``shape = [N, *]`` 的 ``self.v`` 。
@@ -114,20 +108,15 @@ class ParametricLIFNode(BaseNode):
             after firing a spike. If ``None``, the neuron's voltage will subtract ``v_threshold`` after firing a spike
         :type v_reset: Optional[float]
 
-        :param surrogate_function: the function for calculating surrogate gradients of the heaviside step function in backward
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: whether detach the computation graph of reset in backward
         :type detach_reset: bool
 
         :param step_mode: the step mode, which can be `s` (single-step) or `m` (multi-step)
         :type step_mode: str
-
-        :param backend: backend for this neurons layer. Different ``step_mode`` may support different backends. Users can
-            print ``self.supported_backends`` to check what backends are supported by the current ``step_mode``. This argument
-            is an explicit execution-backend choice: ``'torch'``, ``'cupy'``, and ``'triton'`` each use their own backend and
-            are not silently upgraded to another backend. If supported, ``'cupy'`` or ``'triton'`` is usually faster
-        :type backend: str
 
         :param store_v_seq: when using ``step_mode = 'm'`` and given input with ``shape = [T, N, *]``, this option controls
             whether storing the voltage at each time-step to ``self.v_seq`` with ``shape = [T, N, *]``. If set to ``False``,
@@ -143,22 +132,12 @@ class ParametricLIFNode(BaseNode):
             v_reset,
             surrogate_function,
             detach_reset,
-            step_mode,
-            backend,
-            store_v_seq,
+            step_mode=step_mode,
+            store_v_seq=store_v_seq,
         )
         self.decay_input = decay_input
         init_w = -math.log(init_tau - 1.0)
         self.w = nn.Parameter(torch.as_tensor(init_w))  # as reciprocal_tau
-
-    @property
-    def supported_backends(self):
-        if self.step_mode == "s":
-            return ("torch",)
-        elif self.step_mode == "m":
-            return ("torch", "cupy", "triton")
-        else:
-            raise ValueError(self.step_mode)
 
     def extra_repr(self):
         with torch.no_grad():
@@ -185,81 +164,26 @@ class ParametricLIFNode(BaseNode):
         )
         return (spike,), (v, *states[1:])
 
-    def multi_step_functional_forward(
-        self,
-        inputs: tuple[torch.Tensor, ...],
-        states: tuple[object, ...],
-        **kwargs: object,
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        x_seq = inputs[0]
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
         v = states[0]
-
-        if self.backend == "cupy":
-            spike_seq, v, _ = functional.plif_multi_step_cupy(
-                x_seq,
-                v,
-                self.w,
-                self.decay_input,
-                self.v_threshold,
-                self.v_reset,
-                self.surrogate_function,
-                self.detach_reset,
-                False,
-            )
-        elif self.backend == "triton":
-            function = (
-                _plif_multi_step_triton_mp
-                if self._triton_precision is not None
-                else functional.plif_multi_step_triton
-            )
-            spike_seq, v, _ = function(
-                x_seq,
-                v,
-                self.w,
-                self.decay_input,
-                self.v_threshold,
-                self.v_reset,
-                self.surrogate_function,
-                self.detach_reset,
-                False,
-                *(() if self._triton_precision is None else (self._triton_precision,)),
-            )
-        elif self.backend == "torch":
-            return super().multi_step_functional_forward(inputs, states, **kwargs)
-        else:
-            raise ValueError(self.backend)
-
-        return (spike_seq,), (v,)
-
-    def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
-        if not self.store_v_seq or self.backend == "torch":
-            return super().multi_step_forward(x_seq, *args, **kwargs)
-
-        states = self.materialize_states(
-            (x_seq, *args), tuple(self._memories.values()), "m"
-        )
-        function = {
-            "cupy": functional.plif_multi_step_cupy,
-            "triton": _plif_multi_step_triton_mp
-            if self._triton_precision is not None
-            else functional.plif_multi_step_triton,
-        }[self.backend]
-        spike_seq, v, v_seq = function(
-            x_seq,
-            states[0],
+        spikes, v, trace = functional.plif_multi_step(
+            inputs[0],
+            v,
             self.w,
             self.decay_input,
             self.v_threshold,
             self.v_reset,
             self.surrogate_function,
             self.detach_reset,
-            True,
-            *(
-                ()
-                if self.backend != "triton" or self._triton_precision is None
-                else (self._triton_precision,)
-            ),
+            store_v_seq,
+            neuron_storage=None
+            if self._neuron_precision is None
+            else self._neuron_precision[0],
+            neuron_fwd="fp32"
+            if self._neuron_precision is None
+            else self._neuron_precision[1],
+            neuron_bwd="fp32"
+            if self._neuron_precision is None
+            else self._neuron_precision[2],
         )
-        self.v = v
-        self.v_seq = v_seq
-        return spike_seq
+        return (spikes,), (v, *states[1:]), trace

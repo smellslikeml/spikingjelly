@@ -1,13 +1,22 @@
 FlexSN
 ======
 
-本页作者：`黄一凡 (AllenYolk) <https://github.com/AllenYolk>`_、`wei.fang <https://github.com/fangwei123456>`_
+作者：`黄一凡 (AllenYolk) <https://github.com/AllenYolk>`_、`wei.fang <https://github.com/fangwei123456>`_
 
 English version: :doc:`../en/flexsn`
 
 ``FlexSN`` 可以把用户用纯 PyTorch 编写的单步神经元动力学转换成有状态的
 SpikingJelly 神经元，并为多步 CUDA 计算生成 Triton 内核。预定义 IF、LIF、PLIF
-神经元的 Triton 用法见 :doc:`./triton_backend`。
+神经元的设备分发用法见 :doc:`./triton_backend`。
+
+你可以用 FlexSN 定义自己的神经元动力学。使用内置神经元时，调用公开的
+神经元或函数式接口。
+
+.. note::
+
+    示例中的 ``torch.sigmoid`` 输出连续值，用来展示函数组合和梯度。内置 LIF 则采用
+    阶跃前向和替代梯度，两者不等价。构造时会用单位 Tensor 执行 core，因此 core
+    应保持纯函数，不捕获 Tensor 或模块；参数通过 ``static_inputs`` 传入。
 
 用函数描述神经元动力学
 ----------------------
@@ -28,7 +37,7 @@ SpikingJelly 神经元，并为多步 CUDA 计算生成 Triton 内核。预定�
         -> (*outputs, *updated_states)
 
 返回值末尾的 ``num_states`` 个 Tensor 必须与输入状态一一对应。以输入不衰减、
-软重置的 LIF 神经元为例：
+软重置 LIF 的平滑近似为例：
 
 .. code-block:: python
 
@@ -48,7 +57,7 @@ SpikingJelly 神经元，并为多步 CUDA 计算生成 Triton 内核。预定�
 --------------------
 
 考虑一个具有双输入、双输出和双状态的神经元。``rho`` 调整第一个输出的阈值，
-``y`` 决定膜电位采用硬重置还是软重置：
+``y`` 控制硬重置与软重置的混合比例：
 
 .. code-block:: python
 
@@ -78,8 +87,8 @@ SpikingJelly 神经元，并为多步 CUDA 计算生成 Triton 内核。预定�
 .. image:: ../../_static/tutorials/flexsn/neuron.png
     :width: 100%
 
-构造 ``FlexSN`` 时指定状态数量。输入和输出数量由函数签名以及构造时的一次单位
-Tensor 调用推导，不需要示例输入：
+构造 ``FlexSN`` 时传入状态数量。输入和输出数量由函数签名及一次单位 Tensor
+调用推导，构造函数无需示例输入：
 
 .. code-block:: python
 
@@ -89,7 +98,6 @@ Tensor 调用推导，不需要示例输入：
         core=complicated_lif_core_generator(beta=0.5, gamma=0.9),
         num_states=2,
         step_mode="m",
-        backend="triton",
         store_state_seqs=True,
     ).cuda()
 
@@ -103,7 +111,8 @@ Tensor 调用推导，不需要示例输入：
     print(v_seq.shape, rho_seq.shape)
     print(final_v.shape, final_rho.shape)
 
-当 ``core`` 只有一个输出时，``forward`` 直接返回 Tensor；有多个输出时返回 tuple。
+输出和状态序列的形状为 ``[16, 3, 32, 32]``，最终状态的形状为
+``[3, 32, 32]``。当 ``core`` 只有一个输出时，``forward`` 直接返回 Tensor；有多个输出时返回 tuple。
 ``states`` 和 ``state_seqs`` 始终是 tuple。处理完一段独立序列后，应调用 ``reset()``
 清除托管状态。
 
@@ -118,14 +127,13 @@ Tensor 调用推导，不需要示例输入：
     f_torch = neuron.FlexSN(
         core=complicated_lif_core_generator(beta=0.5, gamma=0.9),
         num_states=2,
-        backend="torch",
     )
     initial_states = (
         torch.zeros_like(x[0]),
         torch.zeros_like(x[0]),
     )
     (s1, s2), (final_v, final_rho) = f_torch.functional_forward(
-        (x, y), initial_states, static_inputs=()
+        (x, y), initial_states
     )
     assert f_torch.states == (None, None)
 
@@ -160,10 +168,11 @@ PLIF 动力学使用可训练参数控制膜电位衰减：
         plif_core,
         num_states=1,
         static_inputs=(w,),
-        backend="torch",
     )
 
-函数式调用必须显式传入静态值，因此可以在不修改模块参数的情况下使用另一组参数：
+``functional_forward`` 默认使用当前注册的静态输入，包括设备或 dtype 转换后的值。
+因此 ``base.to_functional_forward`` 和 ``memopt.checkpoint_module`` 可以在网络中
+为每个 FlexSN 绑定其自身参数。显式元组可覆盖本次调用的值，不替换模块参数：
 
 .. code-block:: python
 
@@ -173,100 +182,76 @@ PLIF 动力学使用可训练参数控制膜电位衰减：
         (x_seq,), v0, static_inputs=(torch.tensor(1.0),)
     )
 
-静态 Tensor 必须是标量，或与单步输入具有相同元素数；不支持任意广播。
+输入和状态的单步元素数、数据类型及设备必须相同。静态张量也须使用相同的数据类型
+和设备，并且是标量或与单步输入具有相同元素数；不支持任意广播。
+显式 ``()`` 表示没有静态输入，仅在未注册静态输入时有效。底层的
+``single_step_functional_forward`` 和 ``multi_step_functional_forward`` 也默认
+使用已注册的 ``static_inputs``。
 
-验证前向与反向传播
-------------------
+自动执行与 ``torch.compile``
+----------------------------------------
 
-``backend="torch"`` 是参考实现。开发新动力学时，应先比较 Torch 和 Triton 的输出、
-最终状态、状态轨迹和输入梯度：
-
-.. code-block:: python
-
-    core = complicated_lif_core_generator(beta=0.5, gamma=0.9)
-    n_torch = neuron.FlexSN(
-        core, 2, backend="torch", store_state_seqs=True
-    ).cuda()
-    n_triton = neuron.FlexSN(
-        core, 2, backend="triton", store_state_seqs=True
-    ).cuda()
-
-    x = torch.randn([16, 3, 32, 32], device="cuda")
-    y = torch.randn([16, 3, 32, 32], device="cuda")
-    x_torch = x.clone().requires_grad_(True)
-    y_torch = y.clone().requires_grad_(True)
-    x_triton = x.clone().requires_grad_(True)
-    y_triton = y.clone().requires_grad_(True)
-
-    s1_torch, s2_torch = n_torch(x_torch, y_torch)
-    s1_triton, s2_triton = n_triton(x_triton, y_triton)
-    grad = torch.randn_like(s1_torch)
-    s1_torch.backward(grad)
-    s1_triton.backward(grad)
-
-    torch.testing.assert_close(s1_triton, s1_torch)
-    torch.testing.assert_close(s2_triton, s2_torch)
-    torch.testing.assert_close(n_triton.states, n_torch.states)
-    torch.testing.assert_close(n_triton.state_seqs, n_torch.state_seqs)
-    torch.testing.assert_close(x_triton.grad, x_torch.grad)
-    torch.testing.assert_close(y_triton.grad, y_torch.grad)
-
-后端与 ``torch.compile``
-------------------------
-
-``FlexSN`` 提供三个后端：
-
-.. list-table::
-   :header-rows: 1
-   :widths: 18 18 64
-
-   * - 后端
-     - 设备
-     - 用途
-   * - ``"torch"``
-     - CPU / CUDA
-     - 参考实现；支持单步和多步模式
-   * - ``"hop"``
-     - CPU / CUDA
-     - compiler-visible scan；只支持多步模式，适合与外层网络联合编译
-   * - ``"triton"``
-     - CUDA
-     - 根据 ``core`` 生成专用前向与反向内核；只支持多步模式
-
-HOP 路径可以直接交给 ``torch.compile``：
-
-.. code-block:: python
-
-    model = neuron.FlexSN(lif_core, 1, backend="hop")
-    compiled_model = torch.compile(model, fullgraph=True)
-    output = compiled_model(torch.randn(8, 64, 512))
-
-Triton 路径在第一次收到真实 CUDA 输入时，按输入的 dtype 和 device 构建运行时，
-构造模块时不需要示例 Tensor。外层网络仍可使用 ``torch.compile``：
+FlexSN 在 CPU 上使用 Torch。CUDA 多步调用仅在 Triton 同时支持 core 和输入 dtype
+时使用生成的内核。若输入 dtype 不受支持（例如 ``torch.float64``）或 core 无法融合，
+则使用 Torch/HOP。构造函数不接收 backend 参数。
 
 .. code-block:: python
 
     import torch.nn as nn
+    from spikingjelly.activation_based import neuron
 
-    flex = neuron.FlexSN(lif_core, 1, backend="triton").cuda()
-    model = nn.Sequential(
-        nn.Linear(512, 512),
-        flex,
-        nn.Linear(512, 512),
-    ).cuda()
-    model = torch.compile(model, fullgraph=True)
-    output = model(torch.randn(8, 64, 512, device="cuda"))
+    flex = neuron.FlexSN(lif_core, 1).cuda()
+    model = nn.Sequential(nn.Linear(512, 512), flex, nn.Linear(512, 512)).cuda()
+    compiled = torch.compile(model, fullgraph=True)
+    output = compiled(torch.randn(8, 64, 512, device="cuda"))
 
-Triton 不支持的 ``core`` 算子或内核构建失败会直接抛出异常，不会切换到 HOP 或
-Torch。选择 Triton 后端后，执行路径不会在用户不知情时改变。
+支持的 CUDA core 会在首次接收真实 CUDA 输入时编译。选定 Triton 后的内核错误
+会直接报告。
 
-使用限制与迁移
---------------
+使用限制
+--------
 
 * 多步输入的首维是时间维 ``T``；``T == 0`` 会被拒绝。
-* ``hop`` 和 ``triton`` 只支持 ``step_mode="m"``。
-* 修改 backend 或 step mode 会保留最终状态，但清除派生的 ``state_seqs``。
-* 旧构造参数 ``num_inputs``、``num_outputs``、``example_inputs``、
-  ``example_outputs`` 和 ``requires_grad`` 已删除。
-* 旧 ``FlexSNKernel`` 和 ``FlexSN.kernel`` 已删除；显式状态调用统一使用
-  ``functional_forward``。
+* 单步模式直接执行 core；自动 CUDA 融合只用于 ``step_mode="m"``。
+* 修改 step mode 会保留最终状态，但清除派生的 ``state_seqs``。
+
+训练与状态管理
+----------------------------
+
+下面的训练示例使用可训练静态输入并保存完整轨迹。反向和参数更新后重置独立
+batch；连续序列可保留状态。最后一次显式状态调用不改变模块的托管状态：
+
+.. code-block:: python
+
+    import torch
+    from spikingjelly.activation_based import neuron
+
+
+    def smooth_core(x, v, w):
+        h = v + w.sigmoid() * (x - v)
+        output = torch.sigmoid(h - 1.0)
+        return output, h * (1.0 - output)
+
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    node = neuron.FlexSN(
+        smooth_core,
+        1,
+        static_inputs=(torch.nn.Parameter(torch.tensor(0.0)),),
+        store_state_seqs=True,
+    ).to(device)
+    optimizer = torch.optim.SGD(node.parameters(), lr=0.01)
+    x = torch.rand(4, 2, 8, device=device, requires_grad=True)
+    output = node(x)
+    assert node.state_seqs[0].shape == x.shape
+    (output.sum() + node.states[0].sum()).backward()
+    assert node.static_inputs[0].grad is not None
+    optimizer.step()
+    node.reset()
+    assert node.states == (None,)
+    # Explicit-state calls return output/state tuples without changing managed state.
+    outputs, states = node.functional_forward(
+        (x.detach(),), (torch.zeros_like(x[0]),), static_inputs=node.static_inputs
+    )
+    assert outputs[0].shape == x.shape and states[0].shape == x.shape[1:]
+    assert node.states == (None,)

@@ -151,8 +151,12 @@ events.out.tfevents.*
 workspace/
 /w1.py
 
-# Local-only agent skills & Codex state
-.agents/
+# Local-only agent skills & Codex state, except the public spec-graph skill
+!.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/spec-graph/
 .codex/
 .goal*/
 .review-*-loop-state.json
@@ -171,3 +175,6 @@ benchmark/**/*.qdrep
 benchmark/**/*.sqlite
 results/fp8-blackwell-5090/
 ocr.*
+/logs/plasticity/
+ops/*/_native_build.json
+*.pyd

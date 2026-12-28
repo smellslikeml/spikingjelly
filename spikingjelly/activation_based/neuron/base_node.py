@@ -4,7 +4,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
-from .. import base, surrogate
+from .. import base, functional, surrogate
 
 __all__ = ["BaseNode", "NonSpikingBaseNode", "SimpleBaseNode"]
 
@@ -14,10 +14,10 @@ class SimpleBaseNode(base.MemoryModule):
         self,
         v_threshold: float = 1.0,
         v_reset: Optional[float] = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-    ):
+        step_mode: str = "s",
+    ) -> None:
         """
         **API Language** - :ref:`中文 <SimpleBaseNode.__init__-cn>` | :ref:`English <SimpleBaseNode.__init__-en>`
 
@@ -27,20 +27,18 @@ class SimpleBaseNode(base.MemoryModule):
 
         * **中文**
 
-        面向教学和神经元动力学自定义的纯 PyTorch 接口。``Simple`` 描述的是接口
-        目标，并不表示一种神经元数学模型。该类将 SNN 神经元的充电、放电和重置
-        职责直接表达为 :meth:`neuronal_charge`、:meth:`neuronal_fire` 和
-        :meth:`neuronal_reset`；用户通常只需要重写充电方程。该类不提供原生
-        functional 状态转移，
-        :func:`spikingjelly.activation_based.base.to_functional_forward` 会通过通用
-        状态替换路径转换其实例。
+        普通前向每步依次调用 :meth:`neuronal_charge`、:meth:`neuronal_fire` 和
+        :meth:`neuronal_reset` 来更新膜电位。``SimpleIFNode`` 和 ``SimpleLIFNode``
+        也支持显式传入膜电位。若重写上述任一方法或 ``single_step_forward``，
+        请在 ``single_step_functional_forward`` 中实现相同的计算规则。
 
         :param v_threshold: 神经元的阈值电压
         :type v_threshold: float
         :param v_reset: 神经元的重置电压
         :type v_reset: Optional[float]
-        :param surrogate_function: 反向传播时用来计算脉冲函数梯度的替代函数
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
         :param detach_reset: 是否将 reset 过程的计算图分离
         :type detach_reset: bool
         :param step_mode: 步进模式，可以为 ``'s'`` (单步) 或 ``'m'`` (多步)
@@ -52,22 +50,19 @@ class SimpleBaseNode(base.MemoryModule):
 
         * **English**
 
-        A pure-PyTorch interface for teaching and customizing neuron dynamics.
-        ``Simple`` describes the interface goal; it is not a neuron mathematical
-        model. The class exposes the charge, fire, and reset responsibilities of an
-        SNN neuron directly as :meth:`neuronal_charge`, :meth:`neuronal_fire`, and
-        :meth:`neuronal_reset`; users normally only need to override the charge
-        equation. This class does not provide a native functional transition.
-        Instances are converted by
-        :func:`spikingjelly.activation_based.base.to_functional_forward` through
-        the general state-substitution path.
+        Each ordinary step calls :meth:`neuronal_charge`, :meth:`neuronal_fire`
+        and :meth:`neuronal_reset` in order to update the voltage.
+        ``SimpleIFNode`` and ``SimpleLIFNode`` also accept an explicit voltage.
+        If you override any of these methods or ``single_step_forward``,
+        implement the same equations in ``single_step_functional_forward``.
 
         :param v_threshold: threshold of this neurons layer
         :type v_threshold: float
         :param v_reset: reset voltage of this neurons layer
         :type v_reset: Optional[float]
-        :param surrogate_function: the function for calculating surrogate gradients of the heaviside step function in backward
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
         :param detach_reset: whether detach the computation graph of reset in backward
         :type detach_reset: bool
         :param step_mode: the step mode, which can be ``'s'`` (single-step) or ``'m'`` (multi-step)
@@ -76,6 +71,9 @@ class SimpleBaseNode(base.MemoryModule):
         super().__init__()
         self.v_threshold = v_threshold
         self.v_reset = v_reset
+        if surrogate_function is None:
+            surrogate_function = surrogate.Sigmoid()
+        base._check_stateless(surrogate_function, "surrogate_function")
         self.surrogate_function = surrogate_function
         self.detach_reset = detach_reset
         self.step_mode = step_mode
@@ -158,8 +156,7 @@ class SimpleBaseNode(base.MemoryModule):
 
         * **中文**
 
-        使用单步输入更新 ``self.v``。继承 :class:`SimpleBaseNode` 自定义动力学时，
-        通常只需要实现本方法。
+        用当前输入更新 ``self.v``。重写此方法时，请同步实现 ``single_step_functional_forward``。
 
         :param x: 单步输入张量
         :type x: torch.Tensor
@@ -171,14 +168,16 @@ class SimpleBaseNode(base.MemoryModule):
 
         * **English**
 
-        Update ``self.v`` from one input step. Subclasses of
-        :class:`SimpleBaseNode` normally only need to implement this method to
-        customize their dynamics.
+        Update ``self.v`` from one input step. If you override this method,
+        also implement ``single_step_functional_forward``.
 
         :param x: Single-step input tensor
         :type x: torch.Tensor
         :raises NotImplementedError: If the subclass does not implement a charge equation
         """
+        self.v = self._charge(x, self.v)
+
+    def _charge(self, x, v):
         raise NotImplementedError
 
     def neuronal_fire(self) -> torch.Tensor:
@@ -235,31 +234,100 @@ class SimpleBaseNode(base.MemoryModule):
         :param spike: Output spikes of the current time step
         :type spike: torch.Tensor
         """
-        if self.detach_reset:
-            spike_d = spike.detach()
-        else:
-            spike_d = spike
+        self.v = functional.voltage_reset(
+            self.v, spike, self.v_threshold, self.v_reset, self.detach_reset
+        )
 
-        if self.v_reset is None:
-            # soft reset
-            self.v = self.v - self.v_threshold * spike_d
+    def single_step_functional_forward(
+        self,
+        inputs: tuple[torch.Tensor, ...],
+        states: tuple[object, ...],
+        **kwargs: object,
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
+        r"""
+        **API Language** - :ref:`中文 <SimpleBaseNode.single_step_functional_forward-cn>` | :ref:`English <SimpleBaseNode.single_step_functional_forward-en>`
 
-        else:
-            # hard reset
-            self.v = spike_d * self.v_reset + (1.0 - spike_d) * self.v
+        ----
+
+        .. _SimpleBaseNode.single_step_functional_forward-cn:
+
+        * **中文**
+
+        调用子类的 ``_charge(x, v)`` 计算充电后的膜电位，再计算脉冲和重置后的膜电位。
+        ``SimpleIFNode`` 和 ``SimpleLIFNode`` 分别实现了各自的充电方程。
+        此调用不修改 ``self.v``。
+
+        :param inputs: 单步输入 ``(x,)``。
+        :type inputs: tuple[torch.Tensor, ...]
+        :param states: 标量或与输入同形的电压 ``(v,)``。
+        :type states: tuple[object, ...]
+        :param kwargs: 保留的关键字参数。
+        :type kwargs: object
+        :return: ``((spike,), (v_next,))``。
+        :rtype: tuple[tuple[torch.Tensor, ...], tuple[object, ...]]
+        :raises NotImplementedError: 子类未实现 ``_charge``，或重写了普通前向的计算规则
+            却没有同步重写本方法。
+
+        ----
+
+        .. _SimpleBaseNode.single_step_functional_forward-en:
+
+        * **English**
+
+        Call the subclass's ``_charge(x, v)``, then compute the spike and reset
+        voltage without changing ``self.v``. ``SimpleIFNode`` and ``SimpleLIFNode``
+        each supply their own charge equation.
+
+        :param inputs: One input step ``(x,)``.
+        :type inputs: tuple[torch.Tensor, ...]
+        :param states: Voltage ``(v,)``, scalar or shaped like x.
+        :type states: tuple[object, ...]
+        :param kwargs: Reserved keyword arguments.
+        :type kwargs: object
+        :return: ``((spike,), (v_next,))``.
+        :rtype: tuple[tuple[torch.Tensor, ...], tuple[object, ...]]
+        :raises NotImplementedError: The subclass lacks ``_charge`` or customizes the
+            ordinary step without overriding this method.
+        """
+        cls = type(self)
+        if (
+            cls.single_step_functional_forward
+            is SimpleBaseNode.single_step_functional_forward
+            and any(
+                getattr(cls, name) is not getattr(SimpleBaseNode, name)
+                for name in (
+                    "single_step_forward",
+                    "neuronal_charge",
+                    "neuronal_fire",
+                    "neuronal_reset",
+                )
+            )
+        ):
+            raise NotImplementedError(
+                f"{cls.__name__} overrides managed dynamics. Implement a matching "
+                "single_step_functional_forward."
+            )
+        (v,) = states
+        h = self._charge(inputs[0], v)
+        spike = self.surrogate_function(h - self.v_threshold)
+        v = functional.voltage_reset(
+            h, spike, self.v_threshold, self.v_reset, self.detach_reset
+        )
+        return (spike,), (v,)
 
 
 class BaseNode(base.MemoryModule):
+    _trace_attributes = ("v_seq",)
+
     def __init__(
         self,
         v_threshold: float = 1.0,
         v_reset: Optional[float] = 0.0,
-        surrogate_function: surrogate.SurrogateFunctionBase = surrogate.Sigmoid(),
+        surrogate_function: Optional[surrogate.SurrogateFunctionBase] = None,
         detach_reset: bool = False,
-        step_mode="s",
-        backend="torch",
+        step_mode: str = "s",
         store_v_seq: bool = False,
-    ):
+    ) -> None:
         """
         **API Language** - :ref:`中文 <BaseNode.__init__-cn>` | :ref:`English <BaseNode.__init__-en>`
 
@@ -269,11 +337,14 @@ class BaseNode(base.MemoryModule):
 
         * **中文**
 
-        生产级可微分 SNN 神经元的基类。常规前向由显式状态的 functional
-        状态转移支持；子类应实现 ``single_step_functional_forward``，并仅在存在
-        独立序列实现或专用 kernel 时重写 ``multi_step_functional_forward``。
-        若需要通过 ``neuronal_charge`` 修改 Python 神经元方程，请继承
-        :class:`SimpleBaseNode`。
+        生产级可微分神经元独立实现单步和多步动力学。覆写单步方法仅影响单步。
+        常规多步入口共用 ``_multi_step(inputs, states, store_v_seq, **kwargs)``，
+        返回输出元组、全部末态元组及可选电压轨迹；基类负责 managed 状态提交。
+        需要多步逐次调用单步时请继承 :class:`SimpleBaseNode`。
+
+        已物化的张量状态必须与单步输入形状相同。改变批量或特征形状前调用
+        ``functional.reset_net(node)``；显式状态调用须传入形状匹配的状态。
+        形状不匹配会抛出 ``ValueError``，不会自动丢弃旧状态。
 
         :param v_threshold: 神经元的阈值电压
         :type v_threshold: float
@@ -282,19 +353,15 @@ class BaseNode(base.MemoryModule):
             如果设置为 ``None``，当神经元释放脉冲后，电压会被减去 ``v_threshold``
         :type v_reset: Optional[float]
 
-        :param surrogate_function: 反向传播时用来计算脉冲函数梯度的替代函数
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: 是否将reset过程的计算图分离
         :type detach_reset: bool
 
         :param step_mode: 步进模式，可以为 `'s'` (单步) 或 `'m'` (多步)
         :type step_mode: str
-
-        :param backend: 使用哪种后端。不同的 ``step_mode`` 可能会带有不同的后端。可以通过打印 ``self.supported_backends`` 查看当前
-            使用的步进模式支持的后端。该参数是显式执行后端选择：设置为 ``'torch'``、``'cupy'`` 或 ``'triton'`` 时，
-            将分别使用对应后端，不会隐式切换到其他后端。在支持的情况下，``'cupy'`` 或 ``'triton'`` 后端通常更快。
-        :type backend: str
 
         :param store_v_seq: 在使用 ``step_mode = 'm'`` 时，给与 ``shape = [T, N, *]`` 的输入后，是否保存中间过程的 ``shape = [T, N, *]``
             的各个时间步的电压值 ``self.v_seq`` 。设置为 ``False`` 时计算完成后只保留最后一个时刻的电压，即 ``shape = [N, *]`` 的 ``self.v`` 。
@@ -308,12 +375,17 @@ class BaseNode(base.MemoryModule):
 
         * **English**
 
-        Base class for production differentiable spiking neurons. Regular forward
-        is backed by an explicit-state functional transition. Subclasses should
-        implement ``single_step_functional_forward`` and override
-        ``multi_step_functional_forward`` only for an independent sequence
-        implementation or specialized kernel. Inherit :class:`SimpleBaseNode`
-        instead to modify Python neuron equations through ``neuronal_charge``.
+        Production neurons implement single-step and multi-step dynamics independently.
+        Overriding single-step affects only that mode. The default sequence entry points
+        share ``_multi_step(inputs, states, store_v_seq, **kwargs)``, which returns
+        output and final-state tuples and an optional voltage trace. The base class
+        commits managed state. Use :class:`SimpleBaseNode` for single-step customization
+        that applies across time.
+
+        Materialized tensor states must match the single-step input shape. Call
+        ``functional.reset_net(node)`` before changing batch or feature shape;
+        explicit-state calls must supply matching states. A shape mismatch raises
+        ``ValueError`` without silently discarding the old state.
 
         :param v_threshold: threshold of this neurons layer
         :type v_threshold: float
@@ -322,20 +394,15 @@ class BaseNode(base.MemoryModule):
             after firing a spike. If ``None``, the neuron's voltage will subtract ``v_threshold`` after firing a spike
         :type v_reset: Optional[float]
 
-        :param surrogate_function: the function for calculating surrogate gradients of the heaviside step function in backward
-        :type surrogate_function: surrogate.SurrogateFunctionBase
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[surrogate.SurrogateFunctionBase]
 
         :param detach_reset: whether detach the computation graph of reset in backward
         :type detach_reset: bool
 
         :param step_mode: the step mode, which can be `s` (single-step) or `m` (multi-step)
         :type step_mode: str
-
-        :param backend: backend for this neurons layer. Different ``step_mode`` may support different backends. Users can
-            print ``self.supported_backends`` to check what backends are supported by the current ``step_mode``. This argument
-            is an explicit execution-backend choice: ``'torch'``, ``'cupy'``, and ``'triton'`` each use their own backend and
-            are not silently upgraded to another backend. If supported, ``'cupy'`` or ``'triton'`` is usually faster
-        :type backend: str
 
         :param store_v_seq: when using ``step_mode = 'm'`` and given input with ``shape = [T, N, *]``, this option controls
             whether storing the voltage at each time-step to ``self.v_seq`` with ``shape = [T, N, *]``. If set to ``False``,
@@ -359,11 +426,13 @@ class BaseNode(base.MemoryModule):
         self.v_reset = v_reset
 
         self.detach_reset = detach_reset
+        if surrogate_function is None:
+            surrogate_function = surrogate.Sigmoid()
+        base._check_stateless(surrogate_function, "surrogate_function")
         self.surrogate_function = surrogate_function
 
         self.step_mode = step_mode
-        self.backend = backend
-        self._triton_precision = None
+        self._neuron_precision = None
 
         self.store_v_seq = store_v_seq
 
@@ -475,7 +544,7 @@ class BaseNode(base.MemoryModule):
         )
 
     def extra_repr(self):
-        return f"v_threshold={self.v_threshold}, v_reset={self.v_reset}, detach_reset={self.detach_reset}, step_mode={self.step_mode}, backend={self.backend}"
+        return f"v_threshold={self.v_threshold}, v_reset={self.v_reset}, detach_reset={self.detach_reset}, step_mode={self.step_mode}"
 
     def single_step_forward(self, x: torch.Tensor, *args, **kwargs):
         r"""
@@ -552,27 +621,74 @@ class BaseNode(base.MemoryModule):
         else:
             self.v_seq = torch.cat((v_seq, v_step))
 
-    def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
-        if not self.store_v_seq:
-            return super().multi_step_forward(x_seq, *args, **kwargs)
-
-        inputs = (x_seq, *args)
-        states = self.materialize_states(inputs, tuple(self._memories.values()), "m")
-        output_steps = []
-        v_steps = []
-        for t in range(x_seq.shape[0]):
-            outputs, states = self.single_step_functional_forward(
-                tuple(x[t] for x in inputs), states, **kwargs
-            )
-            output_steps.append(outputs)
-            v_steps.append(states[0])
-
-        for name, value in zip(self._memories, states, strict=True):
-            self._memories[name] = value
-        self.v_seq = torch.stack(v_steps)
-        outputs = tuple(
-            torch.stack(output_seq) for output_seq in zip(*output_steps, strict=True)
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
+        # Both sequence entry points use the same transition. Only managed calls record voltage.
+        raise NotImplementedError(
+            f"{self._get_name()} has no multi-step implementation."
         )
+
+    def multi_step_functional_forward(
+        self,
+        inputs: tuple[torch.Tensor, ...],
+        states: tuple[object, ...],
+        **kwargs: object,
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
+        r"""
+        **API Language** - :ref:`中文 <BaseNode-multi-functional-cn>` | :ref:`English <BaseNode-multi-functional-en>`
+
+        ----
+
+        .. _BaseNode-multi-functional-cn:
+
+        * **中文**
+
+        执行本型号的序列转移。模块 memory、监控轨迹和输入状态均保持不变。
+
+        :param inputs: 时间优先的张量元组，形状为 ``[T, N, ...]``。
+        :type inputs: tuple[torch.Tensor, ...]
+        :param states: 按注册顺序排列的已物化初态。
+        :type states: tuple[object, ...]
+        :param kwargs: 传给序列实现的关键字参数。
+        :type kwargs: object
+        :return: 输出序列元组和末态元组。
+        :rtype: tuple[tuple[torch.Tensor, ...], tuple[object, ...]]
+        :raises NotImplementedError: 本型号未实现序列转移。
+
+        ----
+
+        .. _BaseNode-multi-functional-en:
+
+        * **English**
+
+        Run the model's sequence transition, leaving module memory, monitoring
+        traces and input states untouched.
+
+        :param inputs: Tuple of time-major tensors of shape ``[T, N, ...]``.
+        :type inputs: tuple[torch.Tensor, ...]
+        :param states: Materialized initial states in registration order.
+        :type states: tuple[object, ...]
+        :param kwargs: Keyword arguments passed to the sequence implementation.
+        :type kwargs: object
+        :return: Tuple of output sequences and tuple of final states.
+        :rtype: tuple[tuple[torch.Tensor, ...], tuple[object, ...]]
+        :raises NotImplementedError: The model has no sequence implementation.
+        """
+        outputs, states, _ = self._multi_step(inputs, states, False, **kwargs)
+        return outputs, states
+
+    def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
+        inputs = (x_seq, *args)
+        memories = self._memories
+        states = self.materialize_states(inputs, tuple(memories.values()), "m")
+        outputs, states, trace = self._multi_step(
+            inputs, states, self.store_v_seq, **kwargs
+        )
+        if len(states) != len(memories):
+            raise ValueError(
+                f"{self._get_name()} returned an incorrect number of states."
+            )
+        base._commit_states(memories, states)
+        self.v_seq = trace
         return outputs[0] if len(outputs) == 1 else outputs
 
     def materialize_states(
@@ -581,36 +697,77 @@ class BaseNode(base.MemoryModule):
         states: tuple[object, ...],
         step_mode: str,
     ) -> tuple[object, ...]:
+        if len(states) != len(self._memories):
+            raise ValueError(
+                f"{self._get_name()} expected {len(self._memories)} states, "
+                f"but got {len(states)}."
+            )
         x = inputs[0][0] if step_mode == "m" else inputs[0]
         state_dtype = (
-            self._triton_precision[0]
-            if step_mode == "m" and self._triton_precision is not None
+            self._neuron_precision[0]
+            if step_mode == "m" and self._neuron_precision is not None
             else x.dtype
         )
         v = states[0]
-        if isinstance(v, float):
+        if v is None:
+            raise TypeError(
+                f"{self._get_name()} requires a scalar or tensor for state 'v'."
+            )
+        if type(v) in (int, float):
             v = torch.full_like(x, v, dtype=state_dtype, requires_grad=False)
         elif isinstance(v, torch.Tensor):
             if v.shape != x.shape:
-                v = torch.full(
-                    x.shape,
-                    self.v_reset if self.v_reset is not None else 0.0,
-                    dtype=state_dtype,
-                    device=x.device,
-                    requires_grad=False,
+                raise ValueError(
+                    f"{type(self).__name__} state shape {tuple(v.shape)} does not "
+                    f"match input {tuple(x.shape)}; call reset_net(node) before "
+                    "changing input shape, or supply matching explicit states."
                 )
             elif v.dtype != state_dtype or v.device != x.device:
                 v = v.to(dtype=state_dtype, device=x.device)
         return (v, *states[1:])
 
 
+_NON_SPIKING_DECODES = ("max-mem", "max-abs-mem", "mean-mem", "last-mem")
+
+
 class NonSpikingBaseNode(nn.Module, base.MultiStepModule):
     def __init__(self, decode: Optional[str] = None):
-        """
-        :param decode: 解码方式。若不为 ``None``，在 ``forward`` 中将使用该方式对膜电位序列进行解码
+        r"""
+        **API Language** - :ref:`中文 <NonSpikingBaseNode.__init__-cn>` | :ref:`English <NonSpikingBaseNode.__init__-en>`
+
+        ----
+
+        .. _NonSpikingBaseNode.__init__-cn:
+
+        * **中文**
+
+        非脉冲节点基类，输出膜电位，或按 ``decode`` 解码后输出。
+
+        :param decode: 解码方式。可选值为 ``'max-mem'``、``'max-abs-mem'``、``'mean-mem'``
+            和 ``'last-mem'``。为 ``None`` 时，``forward`` 返回完整的膜电位序列，
+            即包含 ``T`` 个张量的列表。
         :type decode: Optional[str]
+        :raises ValueError: ``decode`` 不是 ``None`` 或上述取值之一。
+
+        ----
+
+        .. _NonSpikingBaseNode.__init__-en:
+
+        * **English**
+
+        Base class of non-spiking nodes that outputs the membrane potential, or the decoded output specified by ``decode``.
+
+        :param decode: Decoding mode. Available values are ``'max-mem'``, ``'max-abs-mem'``,
+            ``'mean-mem'`` and ``'last-mem'``. When it is ``None``, ``forward`` returns
+            the whole membrane potential sequence, i.e. a list of ``T`` tensors.
+        :type decode: Optional[str]
+        :raises ValueError: If ``decode`` is neither ``None`` nor one of the values above.
         """
         super().__init__()
+        if decode is not None and decode not in _NON_SPIKING_DECODES:
+            raise ValueError(
+                f"decode must be None or one of {_NON_SPIKING_DECODES}, got {decode!r}."
+            )
         self.decode = decode
 
     @abstractmethod
@@ -639,7 +796,7 @@ class NonSpikingBaseNode(nn.Module, base.MultiStepModule):
             return mem
         elif self.decode == "mean-mem":
             return torch.mean(torch.stack(v_seq, 0), 0)
-        elif self.decode == "last_mem":
+        elif self.decode == "last-mem":
             return v_seq[-1]
         else:
             return v_seq

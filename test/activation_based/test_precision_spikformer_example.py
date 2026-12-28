@@ -18,7 +18,6 @@ def _model():
         embed_dims=64,
         num_heads=4,
         depths=2,
-        backend="torch",
     ).train()
 
 
@@ -32,10 +31,10 @@ def test_precision_supports_custom_spikformer_training_loop():
     optimizer.zero_grad(set_to_none=True)
     with precision.autocast_context():
         output = precision.model(x)
-        loss = torch.nn.functional.cross_entropy(output.mean(0), target)
+        loss = torch.nn.functional.cross_entropy(output, target)
     precision.backward(loss, optimizer)
     functional.reset_net(precision.model)
 
-    assert output.shape == (2, 2, 16)
+    assert output.shape == (2, 16)
     assert torch.isfinite(loss)
     assert precision.describe()["conversion_report"]["converted_modules"] == []

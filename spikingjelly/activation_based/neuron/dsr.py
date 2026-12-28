@@ -8,7 +8,7 @@ from .. import base
 __all__ = ["DSRIFNode", "DSRLIFNode"]
 
 
-class DSRIFNode(base.MemoryModule):
+class DSRIFNode(base.MemoryModule, base.MultiStepModule):
     def __init__(
         self,
         T: int = 20,
@@ -18,8 +18,6 @@ class DSRIFNode(base.MemoryModule):
         v_threshold_grad_scaling: float = 1.0,
         v_threshold_lower_bound: float = 0.01,
         step_mode="m",
-        backend="torch",
-        **kwargs,
     ):
         """
         **API Language** - :ref:`中文 <DSRIFNode.__init__-cn>` | :ref:`English <DSRIFNode.__init__-en>`
@@ -35,7 +33,7 @@ class DSRIFNode(base.MemoryModule):
         <https://arxiv.org/pdf/2205.00459.pdf>`_ 提出。
         该模型基于对脉冲表示的可微建模，用于低时延、高性能脉冲神经网络训练。
 
-        :param T: 时间步数
+        :param T: 时间步数。输入序列的长度必须等于 ``T``，否则引发 ``ValueError``
         :type T: int
 
         :param v_threshold: 神经元阈值电压的初始值
@@ -56,10 +54,6 @@ class DSRIFNode(base.MemoryModule):
         :param step_mode: 步进模式，仅支持 ``'m'`` （多步）
         :type step_mode: str
 
-        :param backend: 使用的后端。不同 ``step_mode`` 支持的后端可能不同。
-            可通过 ``self.supported_backends`` 查看当前步进模式支持的后端。
-            DSR-IF 仅支持 ``'torch'`` 后端
-        :type backend: str
 
         ----
 
@@ -72,7 +66,8 @@ class DSRIFNode(base.MemoryModule):
         <https://arxiv.org/pdf/2205.00459.pdf>`_.
         This model enables low-latency and high-performance SNN training via differentiable spike representations.
 
-        :param T: number of time-steps
+        :param T: number of time-steps. The input sequence must have exactly
+            ``T`` steps; otherwise ``ValueError`` is raised
         :type T: int
 
         :param v_threshold: initial membrane potential threshold
@@ -93,10 +88,6 @@ class DSRIFNode(base.MemoryModule):
         :param step_mode: step mode, only `'m'` (multi-step) is supported
         :type step_mode: str
 
-        :param backend: backend of this neuron layer. Supported backends depend on ``step_mode``.
-            Users can print ``self.supported_backends`` to check availability.
-            DSR-IF only supports the ``'torch'`` backend
-        :type backend: str
         """
         assert isinstance(T, int)
         assert isinstance(v_threshold, float) and v_threshold >= v_threshold_lower_bound
@@ -104,10 +95,8 @@ class DSRIFNode(base.MemoryModule):
         assert (
             isinstance(v_threshold_lower_bound, float) and v_threshold_lower_bound > 0.0
         )
-        assert step_mode == "m"
 
         super().__init__()
-        self.backend = backend
         self.step_mode = step_mode
         self.T = T
         if v_threshold_training:
@@ -118,13 +107,10 @@ class DSRIFNode(base.MemoryModule):
         self.v_threshold_lower_bound = v_threshold_lower_bound
         self.v_threshold_grad_scaling = v_threshold_grad_scaling
 
-    @property
-    def supported_backends(self):
-        return "torch"
-
-    def extra_repr(self):
+    def extra_repr(self) -> str:
         return (
-            f", T={self.T}"
+            super().extra_repr()
+            + f", T={self.T}"
             + f", init_vth={self.v_threshold}"
             + f", alpha={self.alpha}"
             + f", vth_bound={self.v_threshold_lower_bound}"
@@ -137,6 +123,11 @@ class DSRIFNode(base.MemoryModule):
         states: tuple[object, ...],
         **kwargs: object,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
+        if inputs[0].shape[0] != self.T:
+            raise ValueError(
+                f"{type(self).__name__} expects T={self.T} time-steps, "
+                f"but the input has {inputs[0].shape[0]}."
+            )
         v_threshold = self.v_threshold.clamp(min=self.v_threshold_lower_bound)
         iffunc = self.DSRIFFunction.apply
         y_seq = iffunc(
@@ -193,7 +184,7 @@ class DSRIFNode(base.MemoryModule):
                 return input_grad, None, v_threshold_grad, None, None
 
 
-class DSRLIFNode(base.MemoryModule):
+class DSRLIFNode(base.MemoryModule, base.MultiStepModule):
     def __init__(
         self,
         T: int = 20,
@@ -205,8 +196,6 @@ class DSRLIFNode(base.MemoryModule):
         v_threshold_grad_scaling: float = 1.0,
         v_threshold_lower_bound: float = 0.1,
         step_mode="m",
-        backend="torch",
-        **kwargs,
     ):
         """
         **API Language** - :ref:`中文 <DSRLIFNode.__init__-cn>` | :ref:`English <DSRLIFNode.__init__-en>`
@@ -221,7 +210,7 @@ class DSRLIFNode(base.MemoryModule):
         `Training High-Performance Low-Latency Spiking Neural Networks by Differentiation on Spike Representation
         <https://arxiv.org/pdf/2205.00459.pdf>`_ 提出。该模型通过对脉冲表示进行可微建模，实现低时延、高性能的脉冲神经网络训练。
 
-        :param T: 时间步数
+        :param T: 时间步数。输入序列的长度必须等于 ``T``，否则引发 ``ValueError``
         :type T: int
 
         :param v_threshold: 神经元阈值电压的初始值
@@ -248,10 +237,6 @@ class DSRLIFNode(base.MemoryModule):
         :param step_mode: 步进模式，仅支持 ``'m'`` （多步）
         :type step_mode: str
 
-        :param backend: 使用的后端。不同 ``step_mode`` 支持的后端可能不同。
-            可通过 ``self.supported_backends`` 查看当前步进模式支持的后端。
-            DSR-LIF 仅支持 ``'torch'`` 后端
-        :type backend: str
 
         ----
 
@@ -264,7 +249,8 @@ class DSRLIFNode(base.MemoryModule):
         <https://arxiv.org/pdf/2205.00459.pdf>`_.
         This model enables low-latency and high-performance SNN training by differentiating spike representations.
 
-        :param T: number of time-steps
+        :param T: number of time-steps. The input sequence must have exactly
+            ``T`` steps; otherwise ``ValueError`` is raised
         :type T: int
 
         :param v_threshold: initial membrane potential threshold
@@ -291,10 +277,6 @@ class DSRLIFNode(base.MemoryModule):
         :param step_mode: step mode, only `'m'` (multi-step) is supported
         :type step_mode: str
 
-        :param backend: backend of this neuron layer. Supported backends depend on ``step_mode``.
-            Users can print ``self.supported_backends`` to check availability.
-            DSR-LIF only supports the ``'torch'`` backend
-        :type backend: str
         """
         assert isinstance(T, int)
         assert isinstance(v_threshold, float) and v_threshold >= v_threshold_lower_bound
@@ -302,10 +284,8 @@ class DSRLIFNode(base.MemoryModule):
         assert (
             isinstance(v_threshold_lower_bound, float) and v_threshold_lower_bound > 0.0
         )
-        assert step_mode == "m"
 
         super().__init__()
-        self.backend = backend
         self.step_mode = step_mode
         self.T = T
         if v_threshold_training:
@@ -318,13 +298,10 @@ class DSRLIFNode(base.MemoryModule):
         self.v_threshold_lower_bound = v_threshold_lower_bound
         self.v_threshold_grad_scaling = v_threshold_grad_scaling
 
-    @property
-    def supported_backends(self):
-        return "torch"
-
-    def extra_repr(self):
+    def extra_repr(self) -> str:
         return (
-            f", T={self.T}"
+            super().extra_repr()
+            + f", T={self.T}"
             + f", init_vth={self.v_threshold}"
             + f", tau={self.tau}"
             + f", dt={self.delta_t}"
@@ -339,6 +316,11 @@ class DSRLIFNode(base.MemoryModule):
         states: tuple[object, ...],
         **kwargs: object,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
+        if inputs[0].shape[0] != self.T:
+            raise ValueError(
+                f"{type(self).__name__} expects T={self.T} time-steps, "
+                f"but the input has {inputs[0].shape[0]}."
+            )
         v_threshold = self.v_threshold.clamp(min=self.v_threshold_lower_bound)
         liffunc = self.DSRLIFFunction.apply
         y_seq = liffunc(

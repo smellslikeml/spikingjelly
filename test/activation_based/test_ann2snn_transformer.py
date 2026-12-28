@@ -48,7 +48,6 @@ from spikingjelly.activation_based.ann2snn.recipes.sta_transformer import (
     _STASpikeEncoder,
 )
 from spikingjelly.activation_based.neuron import STBIFNode
-from spikingjelly.activation_based.triton_kernel.neuron_kernel import stbif
 
 TinyModelOutput = namedtuple("TinyModelOutput", ["logits", "hidden"])
 
@@ -777,21 +776,9 @@ def test_spikezip_stbif_matches_quantizer_accumulation():
     for step in range(16):
         delta = x if step == 0 else torch.zeros_like(x)
         out = neuron(delta)
+        assert set(torch.unique(out).tolist()).issubset({-0.25, 0.0, 0.25})
         accumulated = out if accumulated is None else accumulated + out
     assert torch.allclose(accumulated, expected)
-    assert set(torch.unique(neuron.cur_output).tolist()).issubset({-1.0, 0.0, 1.0})
-
-
-def test_spikezip_stbif_backend_at_construction():
-    assert STBIFNode(0.25, level=8).backend == "torch"
-    if _TRITON_AVAILABLE:
-        assert (
-            STBIFNode(0.25, level=8, step_mode="m", backend="triton").backend
-            == "triton"
-        )
-    else:
-        with pytest.raises(ImportError, match="Triton is not installed"):
-            STBIFNode(0.25, level=8, step_mode="m", backend="triton")
 
 
 def test_spikezip_stbif_state_follows_module_dtype():
@@ -806,7 +793,22 @@ def test_spikezip_stbif_state_follows_module_dtype():
     assert y.dtype == torch.float64
     assert neuron.q.dtype == torch.float64
     assert neuron.acc_q.dtype == torch.float64
-    assert neuron.cur_output.dtype == torch.float64
+
+
+def test_spikezip_stbif_explicit_state_and_reset():
+    neuron = STBIFNode(1.0, level=8, sym=True)
+    x = torch.tensor([0.75])
+    (out,), states = neuron.functional_forward((x,), (None, None))
+    q, acc_q = states
+    torch.testing.assert_close(out, torch.tensor([1.0]))
+    torch.testing.assert_close(q, torch.tensor([0.25]))
+    torch.testing.assert_close(acc_q, torch.tensor([1.0]))
+    (correction,), _ = neuron.functional_forward((torch.tensor([-0.5]),), states)
+    torch.testing.assert_close(correction, torch.tensor([-1.0]))
+
+    torch.testing.assert_close(neuron(x), out)
+    neuron.reset()
+    torch.testing.assert_close(neuron(x), out)
 
 
 @pytest.mark.parametrize("sym", [False, True])
@@ -828,17 +830,14 @@ def test_spikezip_stbif_optimized_torch_matches_single_step_reference(sym, x):
     loop_seq = torch.stack([reference.single_step_forward(x_t) for x_t in x_seq], dim=0)
     loop_q = reference.q.clone()
     loop_acc_q = reference.acc_q.clone()
-    loop_cur_output = reference.cur_output.clone()
 
     neuron = STBIFNode.from_quantizer(quantizer)
     functional.set_step_mode(neuron, "m")
     y_seq = neuron(x_seq)
 
-    assert neuron.backend == "torch"
     assert torch.allclose(y_seq, loop_seq, atol=1e-6, rtol=1e-6)
     assert torch.allclose(neuron.q, loop_q, atol=1e-6, rtol=1e-6)
     assert torch.allclose(neuron.acc_q, loop_acc_q, atol=1e-6, rtol=1e-6)
-    assert torch.allclose(neuron.cur_output, loop_cur_output, atol=1e-6, rtol=1e-6)
     assert torch.allclose(
         neuron.accumulated, reference.accumulated, atol=1e-6, rtol=1e-6
     )
@@ -850,43 +849,37 @@ def test_spikezip_stbif_rejects_invalid_level(level):
         STBIFNode(0.25, level=level, sym=True)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _TRITON_AVAILABLE,
-    reason="CUDA and Triton are required for SpikeZIP ST-BIF Triton backend.",
-)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 @pytest.mark.parametrize("time_steps", [8, 64])
-def test_spikezip_stbif_triton_matches_torch(dtype, time_steps):
+def test_spikezip_stbif_cuda_matches_torch(dtype, time_steps):
     quantizer = _TinySpikeZIPQuantizer(level=8, sym=True, scale=0.25)
     x = (torch.randn(7, 13, device="cuda", dtype=dtype) * 0.2).contiguous()
     x_seq = _first_real_then_zero_sequence(x, time_steps=time_steps)
 
-    torch_neuron = STBIFNode.from_quantizer(quantizer).cuda()
+    torch_neuron = STBIFNode.from_quantizer(quantizer)
     functional.set_step_mode(torch_neuron, "m")
-    torch_seq = torch_neuron(x_seq)
+    torch_seq = torch_neuron(x_seq.cpu())
 
-    triton_neuron = STBIFNode.from_quantizer(quantizer).cuda()
-    triton_neuron.backend = "triton"
-    functional.set_step_mode(triton_neuron, "m")
-    triton_seq = triton_neuron(x_seq)
+    cuda_neuron = STBIFNode.from_quantizer(quantizer).cuda()
+    functional.set_step_mode(cuda_neuron, "m")
+    cuda_seq = cuda_neuron(x_seq)
 
-    assert torch.allclose(triton_seq, torch_seq, atol=1e-3, rtol=1e-3)
-    assert torch.allclose(triton_neuron.q, torch_neuron.q, atol=1e-3, rtol=1e-3)
-    assert torch.equal(triton_neuron.acc_q, torch_neuron.acc_q)
-    assert torch.allclose(
-        triton_neuron.cur_output,
-        torch_neuron.cur_output,
-        atol=1e-3,
-        rtol=1e-3,
-    )
+    assert torch.allclose(cuda_seq.cpu(), torch_seq, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(cuda_neuron.q.cpu(), torch_neuron.q, atol=1e-3, rtol=1e-3)
+    assert torch.equal(cuda_neuron.acc_q.cpu(), torch_neuron.acc_q)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _TRITON_AVAILABLE,
-    reason="CUDA and Triton are required for SpikeZIP ST-BIF Triton backend.",
-)
-def test_spikezip_stbif_triton_avoids_device_scalar_read():
-    neuron = STBIFNode(0.25, level=8, sym=True, step_mode="m", backend="triton").cuda()
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_spikezip_stbif_cuda_avoids_device_scalar_read():
+    from spikingjelly.activation_based.functional import neuron_implementation
+
+    if (
+        neuron_implementation("stbif", torch.device("cuda"))["implementation"]
+        != "triton"
+    ):
+        pytest.skip("selected CUDA implementation is not Triton")
+    neuron = STBIFNode(0.25, level=8, sym=True, step_mode="m").cuda()
     x_seq = torch.randn(8, 7, 13, device="cuda")
 
     neuron(x_seq)
@@ -901,12 +894,9 @@ def test_spikezip_stbif_triton_avoids_device_scalar_read():
     assert "aten::_local_scalar_dense" not in operation_names
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _TRITON_AVAILABLE,
-    reason="CUDA and Triton are required for SpikeZIP ST-BIF Triton backend.",
-)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_spikezip_stbif_single_step_triton_matches_torch(dtype):
+def test_spikezip_stbif_single_step_cuda_matches_torch(dtype):
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("CUDA device does not support bfloat16")
     quantizer = _TinySpikeZIPQuantizer(level=8, sym=True, scale=0.25)
@@ -917,82 +907,55 @@ def test_spikezip_stbif_single_step_triton_matches_torch(dtype):
     )
     level_indices = torch.arange(8 * 7 * 13, device="cuda").reshape(8, 7, 13)
     x_seq = normalized_levels[level_indices % normalized_levels.numel()] * 0.25
-    torch_neuron = STBIFNode.from_quantizer(quantizer).cuda()
-    triton_neuron = STBIFNode.from_quantizer(quantizer).cuda()
-    triton_neuron.backend = "triton"
+    torch_neuron = STBIFNode.from_quantizer(quantizer)
+    cuda_neuron = STBIFNode.from_quantizer(quantizer).cuda()
 
-    torch_out = torch.stack([torch_neuron(x) for x in x_seq])
-    triton_out = torch.stack([triton_neuron(x) for x in x_seq])
+    torch_out = torch.stack([torch_neuron(x) for x in x_seq.cpu()])
+    cuda_out = torch.stack([cuda_neuron(x) for x in x_seq])
 
-    assert torch.allclose(triton_out, torch_out, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(cuda_out.cpu(), torch_out, atol=1e-3, rtol=1e-3)
     state_tol = {
         torch.float32: 1e-6,
         torch.float16: 5e-3,
         torch.bfloat16: 2e-2,
     }[dtype]
     assert torch.allclose(
-        triton_neuron.q, torch_neuron.q, atol=state_tol, rtol=state_tol
+        cuda_neuron.q.cpu(), torch_neuron.q, atol=state_tol, rtol=state_tol
     )
-    assert torch.equal(triton_neuron.acc_q, torch_neuron.acc_q)
-    assert torch.allclose(
-        triton_neuron.cur_output,
-        torch_neuron.cur_output,
-        atol=1e-3,
-        rtol=1e-3,
-    )
+    assert torch.equal(cuda_neuron.acc_q.cpu(), torch_neuron.acc_q)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _TRITON_AVAILABLE,
-    reason="CUDA and Triton are required",
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
 )
-def test_spikezip_stbif_triton_rounds_half_to_even():
-    dtype = torch.float32
-    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
-        pytest.skip("CUDA device does not support bfloat16")
-    x = torch.zeros(6, device="cuda", dtype=dtype)
-    q = torch.full_like(x, 0.5)
-    acc_q = torch.tensor([0.5, 1.5, 2.5, -0.5, -1.5, -2.5], device="cuda", dtype=dtype)
-    q_threshold = torch.tensor(0.1, device="cuda")
-    pos_max = torch.tensor(10.0, device="cuda")
-    neg_min = torch.tensor(-10.0, device="cuda")
+def test_spikezip_stbif_rounds_initial_count_half_to_even(device):
+    x = torch.zeros(4, 6, device=device)
+    q = torch.full_like(x[0], 0.5)
+    acc_q = torch.tensor([0.5, 1.5, 2.5, -0.5, -1.5, -2.5], device=device)
+    parameters = tuple(torch.tensor(v, device=device) for v in (0.1, 10.0, -10.0))
 
-    expected = functional.stbif_step(
-        x,
-        q,
-        acc_q,
-        q_threshold,
-        pos_max,
-        neg_min,
+    out, q_next, acc_next = functional.stbif_multi_step(x, q, acc_q, *parameters)
+
+    torch.testing.assert_close(out, torch.zeros_like(x))
+    torch.testing.assert_close(q_next, q)
+    torch.testing.assert_close(
+        acc_next, torch.tensor([0.0, 2.0, 2.0, 0.0, -2.0, -2.0], device=device)
     )
-    actual_single = functional.stbif_single_step_triton(
-        x,
-        q,
-        acc_q,
-        q_threshold,
-        pos_max,
-        neg_min,
-    )
-    actual_multi = stbif.multi_step_stbif(
-        x.unsqueeze(0),
-        q,
-        acc_q,
-        q_threshold,
-        pos_max,
-        neg_min,
+    torch.testing.assert_close(
+        acc_q, torch.tensor([0.5, 1.5, 2.5, -0.5, -1.5, -2.5], device=device)
     )
 
-    for actual, reference in zip(actual_single[:4], expected):
-        torch.testing.assert_close(actual, reference)
-    torch.testing.assert_close(actual_multi[0][0], expected[0])
-    for actual, reference in zip(actual_multi[1:4], expected[1:]):
-        torch.testing.assert_close(actual, reference)
 
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _TRITON_AVAILABLE,
-    reason="CUDA and Triton are required",
-)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_multi_step_stbif_rejects_non_scalar_parameters():
     for parameter in ("q_threshold", "pos_max", "neg_min"):
         inputs = {
@@ -1003,7 +966,7 @@ def test_multi_step_stbif_rejects_non_scalar_parameters():
         inputs[parameter] = torch.ones(2, device="cuda")
 
         with pytest.raises(ValueError, match="must be scalar tensors"):
-            stbif.multi_step_stbif(
+            functional.stbif_multi_step(
                 torch.zeros(1, 2, device="cuda"),
                 torch.zeros(2, device="cuda"),
                 torch.zeros(2, device="cuda"),
@@ -1011,10 +974,7 @@ def test_multi_step_stbif_rejects_non_scalar_parameters():
             )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _TRITON_AVAILABLE,
-    reason="CUDA and Triton are required",
-)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_multi_step_stbif_rejects_mismatched_state():
     for state_name in ("q", "acc_q"):
         for invalid_state in (
@@ -1028,7 +988,7 @@ def test_multi_step_stbif_rejects_mismatched_state():
             states[state_name] = invalid_state
 
             with pytest.raises(ValueError, match="shape, dtype, and device"):
-                stbif.multi_step_stbif(
+                functional.stbif_multi_step(
                     torch.zeros(1, 2, device="cuda"),
                     **states,
                     q_threshold=torch.tensor(0.1, device="cuda"),
@@ -1044,7 +1004,7 @@ def test_multi_step_stbif_rejects_mismatched_state_device():
         states[state_name] = states[state_name].cuda()
 
         with pytest.raises(ValueError, match="shape, dtype, and device"):
-            stbif.multi_step_stbif(
+            functional.stbif_multi_step(
                 torch.zeros(1, 2),
                 **states,
                 q_threshold=torch.tensor(0.1),
@@ -1094,6 +1054,17 @@ def test_spikezip_linear_casts_single_step_bias_to_output_dtype():
     assert y.dtype == x.dtype
 
 
+def test_spikezip_rejects_invalid_counter_and_partial_neuron_state():
+    embedding = SpikeZIPEmbedding(nn.Embedding(4, 2))
+    with pytest.raises(TypeError, match="counter"):
+        embedding.functional_forward((torch.tensor([1]),), (None,))
+    node = STBIFNode(1.0, level=8, sym=True)
+    x = torch.ones(2, 3)
+    for bad in ((x, None), (None, x)):
+        with pytest.raises(TypeError, match="acc_q"):
+            node.functional_forward((x,), bad)
+
+
 def test_spikezip_embedding_multi_step_matches_single_step_loop():
     torch.manual_seed(281)
     source = nn.Embedding(12, 5).eval()
@@ -1111,6 +1082,7 @@ def test_spikezip_embedding_multi_step_matches_single_step_loop():
     assert torch.allclose(y_seq, loop_seq)
     assert torch.allclose(y_seq[0], source(x))
     assert torch.count_nonzero(y_seq[1:]) == 0
+    assert torch.count_nonzero(multi(x_seq)) == 0
 
 
 def test_spikezip_embedding_single_step_zero_shape_tracks_current_input():
@@ -1217,6 +1189,52 @@ def test_spikezip_softmax_layernorm_single_step_matches_multi_step_td():
     )
 
 
+@torch.inference_mode()
+@pytest.mark.parametrize("family", ["roberta", "vit"])
+def test_spikezip_attention_explicit_replay(family):
+    torch.manual_seed(277)
+    if family == "roberta":
+        op = SpikeZIPRobertaSelfAttention(_TinyQRobertaSelfAttention(), 8)
+        kwargs = {"attention_mask": torch.randn(2, 1, 1, 5), "output_attentions": True}
+    else:
+        op = SpikeZIPViTSelfAttention(_TinyQViTSelfAttention(), 8)
+        kwargs = {}
+    op.eval()
+    run = op.functional_forward
+    x = torch.randn(2, 5, 8) * 0.2
+    initial = tuple(base.extract_memories(op))
+    with pytest.raises(ValueError, match="set_step_mode"):
+        op(x.unsqueeze(0), **kwargs)
+    assert tuple(base.extract_memories(op)) == initial
+    expected = op(x, **kwargs)
+    saved = tuple(base.extract_memories(op))
+    invalid = (
+        [(1, [saved[1]]), (20, 0.5), (0, torch.tensor(1)), (3, None), (11, None)]
+        if family == "roberta"
+        else [(0, [saved[0]]), (18, 1), (2, False), (5, 1.5), (6, None)]
+    )
+    for i, value in invalid:
+        malformed = list(saved)
+        malformed[i] = value
+        with pytest.raises(TypeError):
+            run((x,), tuple(malformed), **kwargs)
+    for _ in range(2):
+        outputs, updated = run((x,), initial, **kwargs)
+        torch.testing.assert_close(
+            outputs, expected if isinstance(expected, tuple) else (expected,)
+        )
+        torch.testing.assert_close(updated, saved)
+        assert all(a is b for a, b in zip(saved, base.memories(op)))
+    op.reset()
+    if family == "roberta":
+        assert op.t == 0 and op.query.x_cum is not None
+    else:
+        assert op.qkv.x_cum is not None
+    functional.reset_net(op)
+    assert tuple(base.extract_memories(op)) == initial
+
+
+@torch.inference_mode()
 def test_spikezip_roberta_attention_matches_qann_accumulated_output():
     torch.manual_seed(271)
     qann = _TinyQRobertaSelfAttention().eval()
@@ -1225,7 +1243,7 @@ def test_spikezip_roberta_attention_matches_qann_accumulated_output():
     attention_mask = torch.zeros(2, 1, 1, 5)
     qann_out = qann(x, attention_mask=attention_mask)[0]
 
-    snn.reset()
+    functional.reset_net(snn)
     accumulated = None
     for step in range(32):
         delta = x if step == 0 else torch.zeros_like(x)
@@ -1234,6 +1252,7 @@ def test_spikezip_roberta_attention_matches_qann_accumulated_output():
     assert torch.allclose(accumulated, qann_out, atol=1e-5, rtol=1e-5)
 
 
+@torch.inference_mode()
 def test_spikezip_roberta_attention_single_step_matches_multi_step():
     torch.manual_seed(279)
     qann = _TinyQRobertaSelfAttention().eval()
@@ -1244,7 +1263,7 @@ def test_spikezip_roberta_attention_single_step_matches_multi_step():
     functional.set_step_mode(snn, "m")
     multi_seq = snn(x_seq, attention_mask=attention_mask)[0]
     functional.set_step_mode(snn, "s")
-    snn.reset()
+    functional.reset_net(snn)
     loop_seq = torch.stack(
         [snn(x, attention_mask=attention_mask)[0] for x in x_seq],
         dim=0,
@@ -1253,6 +1272,7 @@ def test_spikezip_roberta_attention_single_step_matches_multi_step():
     assert torch.allclose(multi_seq, loop_seq, atol=1e-6, rtol=1e-6)
 
 
+@torch.inference_mode()
 def test_spikezip_roberta_attention_matches_qann_with_finite_mask():
     torch.manual_seed(273)
     qann = _TinyQRobertaSelfAttention().eval()
@@ -1261,7 +1281,7 @@ def test_spikezip_roberta_attention_matches_qann_with_finite_mask():
     attention_mask = torch.randn(2, 1, 1, 5) * 0.1
     qann_out = qann(x, attention_mask=attention_mask)[0]
 
-    snn.reset()
+    functional.reset_net(snn)
     accumulated = None
     for step in range(32):
         delta = x if step == 0 else torch.zeros_like(x)
@@ -1279,6 +1299,7 @@ def test_spikezip_roberta_attention_rejects_head_mask():
         snn(x, head_mask=torch.ones(1, 2, 1, 1))
 
 
+@torch.inference_mode()
 def test_spikezip_vit_attention_matches_qann_accumulated_output():
     torch.manual_seed(274)
     qann = _TinyQViTSelfAttention().eval()
@@ -1286,7 +1307,7 @@ def test_spikezip_vit_attention_matches_qann_accumulated_output():
     x = torch.randn(2, 5, 8) * 0.2
     qann_out = qann(x)
 
-    snn.reset()
+    functional.reset_net(snn)
     accumulated = None
     for step in range(32):
         delta = x if step == 0 else torch.zeros_like(x)
@@ -1295,6 +1316,7 @@ def test_spikezip_vit_attention_matches_qann_accumulated_output():
     assert torch.allclose(accumulated, qann_out, atol=1e-5, rtol=1e-5)
 
 
+@torch.inference_mode()
 def test_spikezip_vit_attention_single_step_matches_multi_step():
     torch.manual_seed(280)
     qann = _TinyQViTSelfAttention().eval()
@@ -1304,12 +1326,13 @@ def test_spikezip_vit_attention_single_step_matches_multi_step():
     functional.set_step_mode(snn, "m")
     multi_seq = snn(x_seq)
     functional.set_step_mode(snn, "s")
-    snn.reset()
+    functional.reset_net(snn)
     loop_seq = torch.stack([snn(x) for x in x_seq], dim=0)
 
     assert torch.allclose(multi_seq, loop_seq, atol=1e-6, rtol=1e-6)
 
 
+@torch.inference_mode()
 def test_spikezip_qann_recipe_converts_tiny_roberta_classifier():
     torch.manual_seed(272)
     qann = _TinySpikeZIPQANNClassifier().eval()
@@ -1358,6 +1381,7 @@ def test_spikezip_qann_recipe_does_not_reuse_level_between_conversions():
     assert unquantized[0].bias_steps == 32
 
 
+@torch.inference_mode()
 def test_spikezip_qann_recipe_converts_tiny_vit_classifier():
     torch.manual_seed(275)
     qann = _TinySpikeZIPViTQANNClassifier().eval()
@@ -1381,6 +1405,100 @@ def test_spikezip_qann_recipe_converts_tiny_vit_classifier():
     assert torch.allclose(actual, expected, atol=1e-5, rtol=1e-5)
 
 
+@torch.inference_mode()
+def test_spikezip_vit_replays_tokens_and_resumes_across_chunks():
+    torch.manual_seed(277)
+    qann = _TinySpikeZIPViTQANNClassifier().eval()
+    qann.cls_token.normal_(0.0, 0.1)
+    qann.pos_embed.normal_(0.0, 0.1)
+    net = ModuleConverter(
+        recipe=SpikeZIPTFQANNRecipe(time_steps=16, model_family="vit")
+    ).convert(qann)
+    x = _first_real_then_zero_sequence(torch.randn(2, 3, 4, 4) * 0.2, 16)
+    run = base.to_functional_forward(net)
+    initial = tuple(base.extract_memories(net))
+    tokens = net._spikezip_tokens
+    with pytest.raises(ValueError, match="non-empty"):
+        tokens.multi_step_functional_forward(
+            (x.new_empty(0, 2, 4, 8), net.cls_token, net.pos_embed), (0,)
+        )
+    out, state = run((x[0],), initial)
+    replay, replay_state = run((x[0],), initial)
+    torch.testing.assert_close((replay, replay_state), (out, state))
+    functional.set_step_mode(net, "m")
+    (tail,), _ = run((x[1:],), state)
+    assert tuple(base.extract_memories(net)) == initial
+    torch.testing.assert_close(torch.cat((out[0].unsqueeze(0), tail)), net(x))
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("family", ["roberta", "vit", "vit-no-softmax"])
+def test_spikezip_attention_resumes_product_history(family):
+    torch.manual_seed(277)
+    if family == "roberta":
+        op = SpikeZIPRobertaSelfAttention(_TinyQRobertaSelfAttention(), 8)
+    else:
+        qann = _TinyQViTSelfAttention()
+        qann.is_softmax = family == "vit"
+        op = SpikeZIPViTSelfAttention(qann, 8)
+    op.eval()
+    functional.set_step_mode(op, "m")
+    x = torch.randn(8, 2, 5, 8) * 0.25
+    kwargs = (
+        {"attention_mask": torch.randn(2, 1, 1, 5) * 0.3} if family == "roberta" else {}
+    )
+    run = op.functional_forward
+    initial = tuple(base.extract_memories(op))
+    (expected,), final = run((x,), initial, **kwargs)
+    (head,), state = run((x[:3],), initial, **kwargs)
+    (tail,), chunked = run((x[3:],), state, **kwargs)
+    torch.testing.assert_close(torch.cat((head, tail)), expected)
+    torch.testing.assert_close(chunked, final)
+
+    # Keep the quantization boundary stable when changing reduction order.
+    op.double()
+    x = x.double()
+    if family == "roberta":
+        kwargs["attention_mask"] = kwargs["attention_mask"].double()
+    op.step_mode = "s"
+    (first,), state = run((x[0],), initial, **kwargs)
+    op.step_mode = "m"
+    if family == "roberta":
+        (middle,), state = run(
+            (x[1:-1],), state, attention_mask=torch.ones_like(kwargs["attention_mask"])
+        )
+    else:
+        (middle,), state = run((x[1:-1],), state)
+    op.step_mode = "s"
+    (last,), state = run((x[-1],), state, **kwargs)
+    op.step_mode = "m"
+    (whole,), end = run((x,), initial, **kwargs)
+    torch.testing.assert_close(torch.cat((first[None], middle, last[None])), whole)
+    torch.testing.assert_close(state, end)
+    assert tuple(base.extract_memories(op)) == initial
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_spikezip_resumes_with_stbif_states_from_another_dtype_or_device(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(277)
+    op = SpikeZIPViTSelfAttention(_TinyQViTSelfAttention(), 8).eval().to(device)
+    op.step_mode = "m"
+    x = torch.randn(5, 2, 5, 8, device=device)
+    _, states = op.functional_forward((x[:2],), tuple(base.extract_memories(op)))
+    expected = op.functional_forward((x[2:],), states)
+    saved = tuple(
+        value.to(device="cpu", dtype=torch.float64)
+        if name.endswith((".q", ".acc_q"))
+        else value
+        for (name, _), value in zip(base.named_memories(op), states, strict=True)
+    )
+    torch.testing.assert_close(op.functional_forward((x[2:],), saved), expected)
+
+
+@torch.inference_mode()
 def test_spikezip_qann_vit_single_step_matches_multi_step():
     torch.manual_seed(282)
     qann = _TinySpikeZIPViTQANNClassifier().eval()
@@ -1405,6 +1523,7 @@ def test_spikezip_qann_vit_single_step_matches_multi_step():
     assert torch.allclose(sequence.sum(dim=0), loop, atol=1e-6, rtol=1e-6)
 
 
+@torch.inference_mode()
 def test_spikezip_qann_vit_preserves_patch_embed_norm():
     torch.manual_seed(285)
     qann = _TinySpikeZIPViTBlocksQANNClassifier().eval()
@@ -1422,6 +1541,7 @@ def test_spikezip_qann_vit_preserves_patch_embed_norm():
     assert torch.allclose(actual, expected, atol=1e-5, rtol=1e-5)
 
 
+@torch.inference_mode()
 def test_spikezip_qann_vit_blocks_single_step_matches_multi_step():
     torch.manual_seed(283)
     qann = _TinySpikeZIPViTBlocksQANNClassifier().eval()
@@ -1448,11 +1568,8 @@ def test_spikezip_qann_vit_blocks_single_step_matches_multi_step():
     assert torch.allclose(sequence.sum(dim=0), loop, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _TRITON_AVAILABLE,
-    reason="CUDA and Triton are required for SpikeZIP ST-BIF Triton backend.",
-)
-def test_spikezip_qann_vit_multistep_triton_matches_torch():
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_spikezip_qann_vit_multistep_cuda_matches_torch():
     torch.manual_seed(284)
     qann = _TinySpikeZIPViTQANNClassifier().eval().cuda()
     images = (torch.randn(2, 3, 4, 4, device="cuda") * 0.2).contiguous()
@@ -1460,19 +1577,19 @@ def test_spikezip_qann_vit_multistep_triton_matches_torch():
         recipe=SpikeZIPTFQANNRecipe(time_steps=32, model_family="vit"),
         device="cuda",
     ).convert(qann)
-    triton_converted = ModuleConverter(
+    cuda_converted = ModuleConverter(
         recipe=SpikeZIPTFQANNRecipe(time_steps=32, model_family="vit"),
         device="cuda",
     ).convert(qann)
     functional.set_step_mode(torch_converted, "m")
-    functional.set_step_mode(triton_converted, "m")
-    functional.set_backend(triton_converted, "triton", instance=STBIFNode)
+    functional.set_step_mode(cuda_converted, "m")
 
     x_seq = _first_real_then_zero_sequence(images, torch_converted.time_steps)
-    torch_logits = torch_converted(x_seq).sum(dim=0)
-    triton_logits = triton_converted(x_seq).sum(dim=0)
+    with torch.inference_mode():
+        torch_logits = torch_converted(x_seq).sum(dim=0)
+        cuda_logits = cuda_converted(x_seq).sum(dim=0)
 
-    assert torch.allclose(triton_logits, torch_logits, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(cuda_logits, torch_logits, atol=1e-5, rtol=1e-5)
 
 
 def test_spikezip_qann_vit_rejects_incomplete_top_level_contract():
@@ -1498,6 +1615,17 @@ def test_sta_sequence_spike_encoder_clamps_zero_threshold():
 
     assert torch.isfinite(y_seq).all()
     assert torch.count_nonzero(y_seq) == 0
+
+
+def test_sta_sequence_spike_encoder_converts_state_dtype_instead_of_resetting():
+    encoder = _STASpikeEncoder(torch.full((3,), 0.25), step_mode="s")
+    encoder(torch.full((2, 3), 0.1))
+    mem = encoder.mem.clone()
+
+    encoder(torch.zeros(2, 3, dtype=torch.float64))
+
+    assert encoder.mem.dtype == torch.float64
+    assert torch.allclose(encoder.mem, mem.double())
 
 
 class TinyUnsupportedSequenceOpClassifier(nn.Module):
@@ -1762,6 +1890,110 @@ class TinyANNMHATransformerBlock(nn.Module):
         return x + self.fc2(self.act(self.fc1(self.norm2(x))))
 
 
+class TinyANNIndexedMHATransformerBlock(TinyANNMHATransformerBlock):
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        norm = self.norm1(x)
+        attn = self.attn(
+            norm,
+            norm,
+            norm,
+            attn_mask=attn_mask,
+            need_weights=False,
+        )[0]
+        x = x + attn
+        return x + self.fc2(self.act(self.fc1(self.norm2(x))))
+
+
+class TinyANNRepeatedIndexedMHATransformerBlock(TinyANNIndexedMHATransformerBlock):
+    def __init__(self, *args, shared: bool = False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.shared = shared
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        norm = self.norm1(x)
+        attn = self.attn(
+            norm,
+            norm,
+            norm,
+            attn_mask=attn_mask,
+            need_weights=False,
+        )
+        if self.shared:
+            y = attn[0]
+            x = x + y + y
+        else:
+            x = x + attn[0] + attn[0]
+        return x + self.fc2(self.act(self.fc1(self.norm2(x))))
+
+
+class TinyANNSharedMHATwiceBlock(TinyANNMHATransformerBlock):
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        norm = self.norm1(x)
+        first, _ = self.attn(norm, norm, norm, attn_mask=attn_mask, need_weights=False)
+        second, _ = self.attn(norm, norm, norm, attn_mask=attn_mask, need_weights=False)
+        x = x + first + second
+        return x + self.fc2(self.act(self.fc1(self.norm2(x))))
+
+
+class TinyANNSharedLayerNormTwiceBlock(TinyANNMHATransformerBlock):
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.fc2(self.act(self.fc1(self.norm1(self.norm1(x)))))
+
+
+class TinyANNSharedGELUTwiceBlock(TinyANNMHATransformerBlock):
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.fc2(self.act(self.act(self.fc1(x))))
+
+
+class TinySharedDropoutTwiceBlock(nn.Module):
+    def __init__(self, embed_dim: int = 8) -> None:
+        super().__init__()
+        self.drop = nn.Dropout(0.0)
+        self.fc = nn.Linear(embed_dim, embed_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(self.drop(x) + self.drop(x))
+
+
+class TinySharedLinearTwiceBlock(nn.Module):
+    def __init__(self, embed_dim: int = 8) -> None:
+        super().__init__()
+        self.lin = nn.Linear(embed_dim, embed_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.lin(x) + self.lin(x)
+
+
+class TinySharedConvTwiceBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(1, 1, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.conv(x.unsqueeze(1))
+        return torch.flatten(y + self.conv(x.unsqueeze(1)), 1)
+
+
 class TinyANNFFNBlock(nn.Module):
     def __init__(self, embed_dim: int = 16, mlp_dim: int = 32, depth: int = 2) -> None:
         super().__init__()
@@ -2007,6 +2239,21 @@ class TinyMHADefaultWeightsBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         output, _ = self.attn(x, x, x)
         return output.mean(dim=1)
+
+
+class TinyMHAIndexedOutputBlock(nn.Module):
+    def __init__(self, index: int) -> None:
+        super().__init__()
+        self.attn = nn.MultiheadAttention(
+            8,
+            2,
+            dropout=0.0,
+            batch_first=True,
+        )
+        self.index = index
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.attn(x, x, x)[self.index].mean(dim=1)
 
 
 class TinyPositionalMHAMaskBlock(nn.Module):
@@ -2693,6 +2940,9 @@ def test_sta_transformer_constant_multistep_continues_state():
     )
     assert torch.equal(second, torch.zeros(3, 2))
     assert constant.t == 6
+    (replayed,), states = base.to_functional_forward(constant)((), (0,))
+    torch.testing.assert_close(replayed, first)
+    assert states == (3,) and constant.t == 6
 
 
 def test_sta_transformer_recipe_mha_default_need_weights_runs():
@@ -2716,6 +2966,19 @@ def test_sta_transformer_recipe_mha_default_need_weights_runs():
 
 def test_sta_transformer_recipe_rejects_mha_attention_weights():
     model = TinyMHAWeightsBlock().eval()
+
+    with pytest.raises(ValueError, match="need_weights=False|attention weights"):
+        Converter(
+            recipe=STATransformerRecipe(
+                time_steps=4,
+                mode="equivalent",
+            )
+        ).convert(model)
+
+
+@pytest.mark.parametrize("index", [1, -1])
+def test_sta_transformer_recipe_rejects_default_mha_weight_indices(index):
+    model = TinyMHAIndexedOutputBlock(index).eval()
 
     with pytest.raises(ValueError, match="need_weights=False|attention weights"):
         Converter(
@@ -2753,6 +3016,131 @@ def test_sta_transformer_recipe_spiking_encoder_stacks_mha_encoder():
 
     assert isinstance(modules["attn"], TDMultiheadAttention)
     assert hasattr(modules["getitem_sta_encoder"], "v_threshold")
+
+
+@pytest.mark.parametrize(
+    "make_recipe",
+    [
+        lambda: TransformerTDEquivalentRecipe(time_steps=4),
+        lambda: STATransformerRecipe(time_steps=4, mode="equivalent"),
+        lambda: STATransformerRecipe(
+            dataloader=[(torch.randn(2, 4, 8),)],
+            time_steps=4,
+            mode="spiking_encoder",
+        ),
+    ],
+    ids=["td_equivalent", "sta_equivalent", "sta_spiking_encoder"],
+)
+def test_indexed_mha_output_converts_like_unpacked_output(make_recipe):
+    torch.manual_seed(46)
+    unpacked = TinyANNMHATransformerBlock(embed_dim=8, num_heads=2, mlp_dim=16).eval()
+    indexed = TinyANNIndexedMHATransformerBlock(
+        embed_dim=8, num_heads=2, mlp_dim=16
+    ).eval()
+    indexed.load_state_dict(unpacked.state_dict())
+    x = torch.randn(2, 4, 8)
+
+    torch.manual_seed(0)
+    converted_unpacked = Converter(recipe=make_recipe()).convert(unpacked)
+    torch.manual_seed(0)
+    converted_indexed = Converter(recipe=make_recipe()).convert(indexed)
+
+    assert isinstance(
+        dict(converted_indexed.named_modules())["attn"], TDMultiheadAttention
+    )
+    torch.testing.assert_close(
+        _run_converted_multistep(converted_indexed, x),
+        _run_converted_multistep(converted_unpacked, x),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "make_recipe",
+    [
+        lambda: TransformerTDEquivalentRecipe(time_steps=4),
+        lambda: STATransformerRecipe(time_steps=4, mode="equivalent"),
+    ],
+    ids=["td_equivalent", "sta_equivalent"],
+)
+def test_indexed_mha_output_readout_matches_ann(make_recipe):
+    torch.manual_seed(47)
+    model = TinyANNIndexedMHATransformerBlock(
+        embed_dim=8, num_heads=2, mlp_dim=16
+    ).eval()
+    converted = Converter(recipe=make_recipe()).convert(model)
+    x = torch.randn(2, 4, 8)
+
+    _assert_converted_readout_matches_ann(converted, model, x)
+
+
+def test_sta_spiking_encoder_shares_one_encoding_for_repeated_attention_reads():
+    torch.manual_seed(48)
+    repeated = TinyANNRepeatedIndexedMHATransformerBlock(
+        embed_dim=8, num_heads=2, mlp_dim=16, shared=False
+    ).eval()
+    shared = TinyANNRepeatedIndexedMHATransformerBlock(
+        embed_dim=8, num_heads=2, mlp_dim=16, shared=True
+    ).eval()
+    shared.load_state_dict(repeated.state_dict())
+    calibration = torch.randn(2, 4, 8)
+    x = torch.randn(2, 4, 8)
+
+    def convert(model):
+        return Converter(
+            recipe=STATransformerRecipe(
+                dataloader=[(calibration.clone(),)],
+                time_steps=4,
+                mode="spiking_encoder",
+            )
+        ).convert(model)
+
+    torch.testing.assert_close(
+        _run_converted_multistep(convert(repeated), x),
+        _run_converted_multistep(convert(shared), x),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "make_recipe",
+    [
+        lambda: STATransformerRecipe(time_steps=4, mode="equivalent"),
+        lambda: STATransformerRecipe(
+            dataloader=[(torch.randn(2, 4, 8),)],
+            time_steps=4,
+            mode="spiking_encoder",
+        ),
+    ],
+    ids=["equivalent", "spiking_encoder"],
+)
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        lambda: TinyANNSharedMHATwiceBlock(embed_dim=8, num_heads=2, mlp_dim=16),
+        lambda: TinyANNSharedLayerNormTwiceBlock(embed_dim=8, num_heads=2, mlp_dim=16),
+        lambda: TinyANNSharedGELUTwiceBlock(embed_dim=8, num_heads=2, mlp_dim=16),
+        lambda: TinySharedLinearTwiceBlock(embed_dim=8),
+        lambda: TinySharedConvTwiceBlock(),
+    ],
+    ids=["multihead_attention", "layer_norm", "gelu", "linear", "conv2d"],
+)
+def test_sta_transformer_recipe_rejects_multi_call_module(make_recipe, make_model):
+    model = make_model().eval()
+
+    with pytest.raises(ValueError, match="called more than once"):
+        Converter(recipe=make_recipe()).convert(model)
+
+
+def test_sta_transformer_recipe_accepts_repeated_stateless_module():
+    model = TinySharedDropoutTwiceBlock(embed_dim=8).eval()
+    converted = Converter(
+        recipe=STATransformerRecipe(time_steps=4, mode="equivalent")
+    ).convert(model)
+
+    assert _run_converted_multistep(converted, torch.randn(2, 4, 8)) is not None
 
 
 def test_sta_transformer_recipe_rejects_mha_add_bias_kv():

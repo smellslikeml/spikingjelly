@@ -7,29 +7,36 @@ English version: :doc:`../en/recurrent_connection_and_stateful_synapse`
 
 自连接模块
 -----------------------
-自连接指的是从输出到输入的连接，例如 [#Effective]_ 一文中的SRNN(recurrent networks of spiking neurons)，如下图所示：
+自连接指的是从输出到输入的连接，例如 [#Effective]_ 一文中的脉冲循环神经网络（SRNN），如下图所示：
 
 .. image:: ../../_static/tutorials/15_recurrent_connection_and_stateful_synapse/SRNN_example.*
     :width: 100%
 
-使用SpikingJelly框架很容易构建出带有自连接的模块。考虑最简单的一种情况，我们给神经元增加一个回路，使得它在 :math:`t` 时刻的输出 :math:`s[t]`，\
-会与下一个时刻的外界输入 :math:`x[t+1]` 相加，共同作为输入。这可以由 :class:`spikingjelly.activation_based.layer.ElementWiseRecurrentContainer` \
-轻松实现。 :class:`ElementWiseRecurrentContainer <spikingjelly.activation_based.layer.ElementWiseRecurrentContainer>` 是一个包装器，\
-给任意的 ``sub_module`` 增加一个额外的自连接。连接的形式可以使用用户自定义的逐元素函数操作 :math:`z=f(x, y)` 来实现。记 :math:`x[t]` 为:math:`t` 时刻整个模块的输入，:math:`i[t]` 和 :math:`y[t]` 是 ``sub_module`` 的输入和输出（注意 :math:`y[t]` 同时也是整个模块的输出），则
+:class:`~spikingjelly.activation_based.layer.ElementWiseRecurrentContainer`
+先计算 ``element_wise_function(previous, current)``，再将结果传给子模块。
+每步输入和输出的形状必须相同。
+
+有状态的反馈请使用支持显式前向的模块。构造容器时会检查模块接口，
+但自定义动力学还需用 ``net.functional_forward`` 验证。例如，只重写
+``SimpleIFNode.neuronal_charge`` 会在显式调用时抛出 ``NotImplementedError``。
+请同时实现 ``single_step_functional_forward``，见 :doc:`neuron`。
+
+记本步外部输入为 :math:`x[t]`，子模块的输入和输出分别为 :math:`i[t]` 和
+:math:`y[t]`，则
 
 .. math::
 
-    i[t] = f(x[t], y[t-1])
+    i[t] = f(y[t-1], x[t])
 
 其中 :math:`f` 是用户自定义的逐元素操作。默认 :math:`y[-1] = 0`。
 
-现在让我们用 ``ElementWiseRecurrentContainer`` 来包装一个IF神经元，逐元素操作设置为加法，因而
+用 ``ElementWiseRecurrentContainer`` 包装一个 IF 神经元，逐元素操作设置为加法，因而
 
 .. math::
 
     i[t] = x[t] + y[t-1].
 
-我们给与 :math:`x[t]=[1.5, 0, ..., 0]` 的输入：
+第一个时间步输入 1.5，后续时间步的外部输入均为 0。
 
 .. code-block:: python
 
@@ -39,10 +46,7 @@ English version: :doc:`../en/recurrent_connection_and_stateful_synapse`
     T = 8
     N = 1
 
-    def element_wise_add(x, y):
-        return x + y
-
-    net = layer.ElementWiseRecurrentContainer(neuron.IFNode(), element_wise_add)
+    net = layer.ElementWiseRecurrentContainer(neuron.IFNode(), torch.add)
     print(net)
     x = torch.zeros([T, N])
     x[0] = 1.5
@@ -51,17 +55,10 @@ English version: :doc:`../en/recurrent_connection_and_stateful_synapse`
 
     functional.reset_net(net)
 
-输出为：
+脉冲输出如下。
 
 .. code-block:: bash
 
-    ElementWiseRecurrentContainer(
-    element-wise function=<function element_wise_add at 0x00000158FC15ACA0>, step_mode=s
-    (sub_module): IFNode(
-        v_threshold=1.0, v_reset=0.0, detach_reset=False, step_mode=s, backend=torch
-        (surrogate_function): Sigmoid(alpha=4.0, spiking=True)
-    )
-    )
     0 x[t]=tensor([1.5000]), s[t]=tensor([1.])
     1 x[t]=tensor([0.]), s[t]=tensor([1.])
     2 x[t]=tensor([0.]), s[t]=tensor([1.])
@@ -71,9 +68,20 @@ English version: :doc:`../en/recurrent_connection_and_stateful_synapse`
     6 x[t]=tensor([0.]), s[t]=tensor([1.])
     7 x[t]=tensor([0.]), s[t]=tensor([1.])
 
-可以发现，由于存在自连接，即便 :math:`t \ge 1` 时 :math:`x[t]=0`，由于输出的脉冲能传回到输入，神经元也能持续释放脉冲。
+第一步的脉冲会反馈到下一步。即使后续外部输入均为零，神经元仍能持续发放脉冲。
 
-可以使用 :class:`spikingjelly.activation_based.layer.LinearRecurrentContainer` 实现更复杂的全连接形式的自连接。
+容器在 ``y`` 中保存反馈，神经元在 ``sub_module.v`` 中保存膜电位。
+``net.reset()`` 仅清除反馈。用 ``functional.reset_net(net)`` 重置两者，
+用 ``functional.detach_net(net)`` 同时截断两条梯度路径。
+
+若普通前向在序列中途失败，请在复用前重置网络。
+``functional_forward`` 保留模块状态，前提是普通回调不读写时间状态。
+重放示例见 :doc:`../../APIs/spikingjelly.activation_based.base`。
+
+:class:`~spikingjelly.activation_based.layer.LinearRecurrentContainer`
+将当前输入与上一步输出拼接后进行线性投影。
+当 ``bias=False`` 且权重固定为 :math:`[I\;R]` 时，
+子模块输入的每一行是 :math:`x[t]+y[t-1]R^\top`。
 
 有状态的突触
 -----------------------
@@ -94,9 +102,7 @@ English version: :doc:`../en/recurrent_connection_and_stateful_synapse`
 
 Sequential FashionMNIST上的对比实验
 -------------------------------------
-接下来让我们在Sequential FashionMNIST上做一个简单的实验，验证自连接和有状态突触是否有助于改善网络的记忆能力。Sequential FashionMNIST指的是
-将原始的FashionMNIST图片一行一行或者一列一列，而不是整个图片，作为输入。在这种情况下，网络必须具有一定的记忆能力，才能做出正确的分类。我们将会把
-图片一列一列的输入，这样对网络而言，就像是从左到右“阅读”一样，如下图所示：
+你将用三个网络对Sequential FashionMNIST进行分类。每张图像按列输入，网络需要保留之前各列的信息，才能判断图像类别：
 
 .. image:: ../../_static/tutorials/recurrent_connection_and_stateful_synapse/samples/a.*
     :width: 50%
@@ -112,15 +118,7 @@ Sequential FashionMNIST上的对比实验
 
     import torch
     import torch.nn as nn
-    import torch.nn.functional as F
-    import torchvision.datasets
     from spikingjelly.activation_based import neuron, surrogate, layer, functional
-    from torch.cuda import amp
-    import os, argparse
-    from torch.utils.tensorboard import SummaryWriter
-    import time
-    import datetime
-    import sys
 
 我们定义一个普通的前馈网络 ``PlainNet``：
 
@@ -178,6 +176,20 @@ Sequential FashionMNIST上的对比实验
         def forward(self, x: torch.Tensor):
             return self.fc(x).mean(0)
 
+这三个网络都按列读取图像，因此输入是一个以图像宽度为时间维的序列。三者的使用方式相同：
+
+.. code:: python
+
+    net = FeedBackNet()
+    # 'functional.set_step_mode' 不会把 LinearRecurrentContainer 内的神经元设为 step_mode = 'm'
+    functional.set_step_mode(net, step_mode='m')
+    img = torch.rand(2, 1, 28, 28)
+    img = img.squeeze(1).permute(2, 0, 1)  # [N, 1, H, W] -> [W, N, H]，视作 [T, N, H]
+    out_fr = net(img)
+    print(out_fr.shape)  # torch.Size([2, 10])
+    # SNN 的神经元带有“记忆”，因此每个 batch 结束后需要重置
+    functional.reset_net(net)
+
 下图展示了3种网络的结构：
 
 .. image:: ../../_static/tutorials/recurrent_connection_and_stateful_synapse/ppt/nets.png
@@ -185,40 +197,21 @@ Sequential FashionMNIST上的对比实验
 
 完整的代码位于 `spikingjelly.activation_based.examples.rsnn_sequential_fmnist <https://github.com/fangwei123456/spikingjelly/blob/master/spikingjelly/activation_based/examples/rsnn_sequential_fmnist.py>`_。我们可以通过命令行直接运行。运行参数为：
 
-.. code:: shell
+.. code-block:: shell
 
-    usage: rsnn_sequential_fmnist.py [-h] [-model MODEL] [-device DEVICE] [-b B] [-epochs N] [-j N] [-data-dir DATA_DIR] [-out-dir OUT_DIR] [-resume RESUME] [-amp] [-cupy] [-opt OPT] [-momentum MOMENTUM] [-lr LR]
-
-    Classify Sequential Fashion-MNIST
-
-    optional arguments:
-    -h, --help          show this help message and exit
-    -model MODEL        use which model, "plain", "ss" (StatefulSynapseNet) or "fb" (FeedBackNet)
-    -device DEVICE      device
-    -b B                batch size
-    -epochs N           number of total epochs to run
-    -j N                number of data loading workers (default: 4)
-    -data-dir DATA_DIR  root dir of Fashion-MNIST dataset
-    -out-dir OUT_DIR    root dir for saving logs and checkpoint
-    -resume RESUME      resume from the checkpoint path
-    -amp                automatic mixed precision training
-    -cupy               use cupy backend
-    -opt OPT            use which optimizer. SDG or Adam
-    -momentum MOMENTUM  momentum for SGD
-    -lr LR              learning rate
-
+    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist --help
 
 分别训练3个模型：
 
 .. code:: shell
 
-    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -cupy -opt sgd -lr 0.1 -j 8 -model plain
+    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -opt sgd -lr 0.1 -j 8 -model plain
 
-    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -cupy -opt sgd -lr 0.1 -j 8 -model fb
+    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -opt sgd -lr 0.1 -j 8 -model fb
 
-    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -cupy -opt sgd -lr 0.1 -j 8 -model ss
+    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -opt sgd -lr 0.1 -j 8 -model ss
 
-下图展示了3种网络的训练曲线：
+上述三条训练命令的参考结果：
 
 .. image:: ../../_static/tutorials/recurrent_connection_and_stateful_synapse/rsnn_train_acc.*
     :width: 100%
@@ -228,7 +221,7 @@ Sequential FashionMNIST上的对比实验
     :width: 100%
 
 
-可以发现， ``StatefulSynapseNet`` 和 ``FeedBackNet`` 的性能都高于 ``PlainNet``，表明自连接和有状态突触都有助于提升网络的记忆能力。
+在这些训练中，``StatefulSynapseNet`` 和 ``FeedBackNet`` 在逐列分类任务上的正确率高于 ``PlainNet``。
 
 .. [#Effective] Yin B, Corradi F, Bohté S M. Effective and efficient computation with multiple-timescale spiking recurrent neural networks[C]//International Conference on Neuromorphic Systems 2020. 2020: 1-8.
 

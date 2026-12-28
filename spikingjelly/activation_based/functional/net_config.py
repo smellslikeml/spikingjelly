@@ -1,58 +1,111 @@
 from __future__ import annotations
-from spikingjelly.logger import logger
 
-from typing import Optional, Union
-from weakref import ReferenceType, WeakKeyDictionary, ref
+from typing import Iterator
 
 import torch.nn as nn
 
+from ...logger import logger
 from .. import base
 
 
 __all__ = [
     "collect_reset_modules",
     "detach_net",
-    "invalidate_reset_cache",
     "reset_collected_modules",
     "reset_net",
-    "set_backend",
     "set_step_mode",
 ]
 
-_RESET_MODULE_CACHE: WeakKeyDictionary[
-    nn.Module, tuple[ReferenceType[nn.Module], ...]
-] = WeakKeyDictionary()
-
 
 def collect_reset_modules(net: nn.Module) -> tuple[nn.Module, ...]:
+    r"""
+    **API Language** - :ref:`中文 <collect_reset_modules-cn>` | :ref:`English <collect_reset_modules-en>`
+
+    ----
+
+    .. _collect_reset_modules-cn:
+
+    * **中文**
+
+    遍历当前 ``net.modules()``，按遍历顺序收集具有可调用 ``reset`` 的模块，
+    包括符合条件的 ``net`` 自身；共享模块按 ``modules()`` 的规则去重。
+    收集不重置状态，也不记录非 ``MemoryModule`` 告警。
+
+    返回的元组是由调用方持有的强引用快照，可交给
+    :func:`reset_collected_modules` 重复使用。增删或替换模块、改变 ``reset``
+    的可调用性后，调用方必须重新收集；旧快照仍引用旧模块。
+
+    :param net: 要收集的网络；不限制其张量的形状、dtype、device 或后端。
+    :type net: torch.nn.Module
+    :return: 可重置模块的有序元组；没有符合条件的模块时为空元组。
+    :rtype: tuple[torch.nn.Module, ...]
+
+    ----
+
+    .. _collect_reset_modules-en:
+
+    * **English**
+
+    Traverse the current ``net.modules()`` and collect modules with a callable
+    ``reset`` in traversal order, including ``net`` itself when eligible. Shared
+    modules are deduplicated by ``modules()``. Collection neither resets state
+    nor emits warnings for non-``MemoryModule`` objects.
+
+    The returned tuple is a caller-owned snapshot of strong references that can
+    be reused with :func:`reset_collected_modules`. Recollect after adding,
+    removing or replacing modules, or changing whether ``reset`` is callable;
+    an old snapshot still references the old modules.
+
+    :param net: Network to collect from; no tensor shape, dtype, device or
+        backend restrictions are imposed.
+    :type net: torch.nn.Module
+    :return: Ordered tuple of resettable modules, empty if none are eligible.
+    :rtype: tuple[torch.nn.Module, ...]
+    """
     return tuple(m for m in net.modules() if callable(getattr(m, "reset", None)))
 
 
-def _supports_reset_cache_key(net: nn.Module) -> bool:
-    net_type = type(net)
-    return net_type.__eq__ is object.__eq__ and net_type.__hash__ is object.__hash__
-
-
-def _resolve_cached_reset_modules(
-    net: nn.Module,
-) -> Optional[tuple[nn.Module, ...]]:
-    if not _supports_reset_cache_key(net):
-        return None
-    cached = _RESET_MODULE_CACHE.get(net)
-    if cached is None:
-        return None
-
-    modules = []
-    for cached_module in cached:
-        module = cached_module()
-        if module is None:
-            invalidate_reset_cache(net)
-            return None
-        modules.append(module)
-    return tuple(modules)
-
-
 def reset_collected_modules(modules: tuple[nn.Module, ...]) -> None:
+    r"""
+    **API Language** - :ref:`中文 <reset_collected_modules-cn>` | :ref:`English <reset_collected_modules-en>`
+
+    ----
+
+    .. _reset_collected_modules-cn:
+
+    * **中文**
+
+    按元组顺序调用每个模块的 ``reset()``，由各模块恢复其状态。
+    此函数直接使用 :func:`collect_reset_modules` 返回的快照，不遍历网络或
+    检查结构变化；空元组不执行任何操作。调用方须在模型变化后重新收集。
+    对非 :class:`~spikingjelly.activation_based.base.MemoryModule` 模块，每次
+    调用其 ``reset()`` 前都会记录告警。异常原样传播，后续模块不会被重置。
+
+    :param modules: 收集得到的模块元组；其中每个模块必须仍具有可调用的
+        ``reset``。张量约束和状态变化由各模块的 ``reset()`` 决定。
+    :type modules: tuple[torch.nn.Module, ...]
+    :raises Exception: 任一模块的 ``reset()`` 抛出异常时原样传播。
+
+    ----
+
+    .. _reset_collected_modules-en:
+
+    * **English**
+
+    Call each module's ``reset()`` in tuple order to restore its state.
+    This function directly reuses the snapshot from :func:`collect_reset_modules`
+    without traversing the network or checking for structural changes; an empty
+    tuple does nothing. The caller must recollect after model changes.
+    Each call warns before resetting a module that is not a
+    :class:`~spikingjelly.activation_based.base.MemoryModule`. Exceptions propagate
+    unchanged and subsequent modules are not reset.
+
+    :param modules: Collected module tuple; each module must still have a
+        callable ``reset``. Tensor constraints and state changes are determined
+        by each module's ``reset()``.
+    :type modules: tuple[torch.nn.Module, ...]
+    :raises Exception: Any exception from a module's ``reset()`` propagates unchanged.
+    """
     for m in modules:
         if not isinstance(m, base.MemoryModule):
             logger.warning(
@@ -62,39 +115,7 @@ def reset_collected_modules(modules: tuple[nn.Module, ...]) -> None:
         m.reset()
 
 
-def invalidate_reset_cache(net: nn.Module) -> None:
-    r"""
-    **API Language** - :ref:`中文 <invalidate_reset_cache-cn>` | :ref:`English <invalidate_reset_cache-en>`
-
-    ----
-
-    .. _invalidate_reset_cache-cn:
-
-    * **中文**
-
-    清除 ``net`` 的 reset 模块缓存。当模型结构发生变化后调用
-    （如 ``torch.compile`` 或模块替换）。
-
-    :param net: 目标网络
-    :type net: torch.nn.Module
-
-    ----
-
-    .. _invalidate_reset_cache-en:
-
-    * **English**
-
-    Clear the reset module cache for ``net``.
-    Call after model structure changes (e.g. ``torch.compile`` or module swaps).
-
-    :param net: Target network
-    :type net: torch.nn.Module
-    """
-    if _supports_reset_cache_key(net):
-        _RESET_MODULE_CACHE.pop(net, None)
-
-
-def reset_net(net: nn.Module):
+def reset_net(net: nn.Module) -> None:
     r"""
     **API Language** - :ref:`中文 <reset_net-cn>` | :ref:`English <reset_net-en>`
 
@@ -104,18 +125,16 @@ def reset_net(net: nn.Module):
 
     * **中文**
 
-    重置 ``net`` 中所有可重置模块的状态。
-
-    该函数会遍历 ``net.modules()`` 中的所有子模块；若某个子模块实现了
-    ``reset()`` 方法，则调用该方法。对于不是
+    遍历 ``net`` 本身及其所有子模块，对提供了 ``reset()`` 的模块各调用一次。
+    即使同一个模块出现在多条路径上，也只重置一次。对于不是
     :class:`~spikingjelly.activation_based.base.MemoryModule` 但实现了
     ``reset()`` 的模块，此函数仍会调用 ``reset()``，同时记录告警。
 
-    首次调用时收集并缓存可重置模块列表，后续调用直接复用缓存。
-    若模型结构发生变化（如 ``torch.compile`` 或模块替换），
-    请调用 :func:`invalidate_reset_cache` 清除缓存。
+    每次调用都重新收集，因此自动包含新增或替换的模块，并跳过已移除的模块。
+    不维护隐式缓存。固定结构的循环可用 :func:`collect_reset_modules` 收集一次，
+    再用 :func:`reset_collected_modules` 快速重置；模型变化后须由调用方重新收集。
 
-    :param net: 任何属于 ``nn.Module`` 子类的网络
+    :param net: 要重置的网络；张量约束和状态变化由各模块的 ``reset()`` 决定。
     :type net: torch.nn.Module
 
 
@@ -127,32 +146,35 @@ def reset_net(net: nn.Module):
 
     * **English**
 
-    Reset the states of all resettable modules in ``net``.
-
-    This function iterates over ``net.modules()`` and calls ``reset()`` on each
-    submodule that implements it. If a submodule is not an instance of
+    Visit ``net`` and all its descendants. Call ``reset()`` once on each
+    module that implements it, even if several paths lead to the same module.
+    If a module is not an instance of
     :class:`~spikingjelly.activation_based.base.MemoryModule` but still defines
     ``reset()``, the function will still call it and emit a warning.
 
-    On the first call, the resettable module list is collected and cached;
-    subsequent calls reuse the cache.
-    If the model structure changes (e.g. ``torch.compile`` or module swaps),
-    call :func:`invalidate_reset_cache` to clear the cache.
+    Every call recollects modules, automatically including added or replaced
+    modules and skipping removed ones. There is no implicit cache. For loops
+    with a fixed structure, collect once with :func:`collect_reset_modules` and
+    reset quickly with :func:`reset_collected_modules`; the caller must recollect
+    after model changes.
 
-    :param net: Any network inherits from ``nn.Module``
+    :param net: Network to reset; tensor constraints and state changes are
+        determined by each module's ``reset()``.
     :type net: torch.nn.Module
 
 
     :raises Exception: Any exception raised by a submodule ``reset()`` call is propagated unchanged
     """
-    cached = _resolve_cached_reset_modules(net)
-    if cached is not None:
-        reset_collected_modules(cached)
-        return
-    modules = collect_reset_modules(net)
-    if _supports_reset_cache_key(net):
-        _RESET_MODULE_CACHE[net] = tuple(ref(module) for module in modules)
-    reset_collected_modules(modules)
+    reset_collected_modules(collect_reset_modules(net))
+
+
+def _step_mode_modules(net: nn.Module) -> Iterator[nn.Module]:
+    modules = [net]
+    while modules:
+        m = modules.pop()
+        yield m
+        if getattr(type(m), "_set_step_mode_visits_children", True):
+            modules.extend(reversed(tuple(m.children())))
 
 
 def set_step_mode(net: nn.Module, step_mode: str):
@@ -165,36 +187,25 @@ def set_step_mode(net: nn.Module, step_mode: str):
 
     * **中文**
 
-    将 ``net`` 中所有具有 ``step_mode`` 属性的模块的步进模式设置为
-    ``step_mode`` 。
+    从 ``net`` 开始，设置所有具有 ``step_mode`` 属性的模块，包括普通
+    ``nn.Sequential`` 中的层。遇到自行调度子模块的容器时，函数切换容器本身，
+    跳过它的子模块，继续处理其他分支。
+
+    只想切换当前模块时，可直接给 ``module.step_mode`` 赋值。
+    ``StepModule`` 的默认实现不会访问子模块。
+
+    :param net: 要切换模式的网络或子模块。
+    :type net: torch.nn.Module
+    :param step_mode: ``"s"`` 表示单步，``"m"`` 表示多步。
+    :type step_mode: str
+    :raises ValueError: 模块不支持所请求的模式，例如将 ``MultiStepContainer``
+        切换为 ``"s"``。此前已修改的模块保留新模式。
 
     .. note::
 
-        :class:`StepModeContainer <spikingjelly.activation_based.layer.container.StepModeContainer>`,
-        :class:`MultiStepContainer <spikingjelly.activation_based.layer.container.MultiStepContainer>`,
-        :class:`SeqToANNContainer <spikingjelly.activation_based.layer.container.SeqToANNContainer>`,
-        :class:`TLastMultiStepContainer <spikingjelly.activation_based.layer.container.TLastMultiStepContainer>`,
-        :class:`TLastSeqToANNContainer <spikingjelly.activation_based.layer.container.TLastSeqToANNContainer>`,
-        :class:`ElementWiseRecurrentContainer <spikingjelly.activation_based.layer.container.ElementWiseRecurrentContainer>`,
-        :class:`LinearRecurrentContainer <spikingjelly.activation_based.layer.container.LinearRecurrentContainer>`
-        的子模块（不包含包装器本身）的 ``step_mode`` 不会被改变。
-
-    若某个模块具有 ``step_mode`` 属性但不是
-    :class:`~spikingjelly.activation_based.base.StepModule`，则该函数仍会尝试赋值，
-    同时记录告警。此时不会执行 ``StepModule`` 的步进模式校验，但模块自身的 setter
-    仍可能校验该值。若希望该模块遵循步进模式约定，请让其继承
-    :class:`~spikingjelly.activation_based.base.StepModule`（或
-    :class:`~spikingjelly.activation_based.base.MemoryModule`），并在调用本函数前初始化
-    有效的 ``step_mode``。
-
-    :param net: 一个神经网络
-    :type net: torch.nn.Module
-
-    :param step_mode: 's' (单步模式) 或 'm' (多步模式)
-    :type step_mode: str
-
-
-    :raises ValueError: 若某个模块的 ``step_mode`` setter 不接受给定的 ``step_mode``，则该异常会原样向上传播
+        若模块有 ``step_mode`` 属性但未继承
+        :class:`~spikingjelly.activation_based.base.StepModule`，函数会记录警告，
+        仍会尝试赋值。该模块自行决定是否接受这个值。
 
     ----
 
@@ -202,65 +213,29 @@ def set_step_mode(net: nn.Module, step_mode: str):
 
     * **English**
 
-    Set ``step_mode`` to ``step_mode`` for all modules in ``net`` that expose a
-    ``step_mode`` attribute.
+    Starting at ``net``, set each module's ``step_mode`` if present, including
+    layers inside a plain ``nn.Sequential``. When a container schedules its
+    own children, the function switches the container, skips its children
+    and continues with other branches.
 
-    .. admonition:: Note
-        :class: note
+    To switch one module, assign ``module.step_mode`` directly. The default
+    ``StepModule`` setter never visits children.
 
-        The submodule (not including the container itself) of
-        :class:`StepModeContainer <spikingjelly.activation_based.layer.container.StepModeContainer>`,
-        :class:`MultiStepContainer <spikingjelly.activation_based.layer.container.MultiStepContainer>`,
-        :class:`SeqToANNContainer <spikingjelly.activation_based.layer.container.SeqToANNContainer>`,
-        :class:`TLastMultiStepContainer <spikingjelly.activation_based.layer.container.TLastMultiStepContainer>`,
-        :class:`TLastSeqToANNContainer <spikingjelly.activation_based.layer.container.TLastSeqToANNContainer>`,
-        :class:`ElementWiseRecurrentContainer <spikingjelly.activation_based.layer.container.ElementWiseRecurrentContainer>`,
-        :class:`LinearRecurrentContainer <spikingjelly.activation_based.layer.container.LinearRecurrentContainer>`
-        will not be changed.
-
-    If a module has a ``step_mode`` attribute but is not an instance of
-    :class:`~spikingjelly.activation_based.base.StepModule`, the function still
-    attempts to assign the new value and emits a warning. In that case, the
-    ``StepModule`` validation is not applied, although the module's own setter
-    may still validate the value. Inherit from
-    :class:`~spikingjelly.activation_based.base.StepModule` (or
-    :class:`~spikingjelly.activation_based.base.MemoryModule`) and initialize a
-    valid ``step_mode`` before calling this function if the module should follow
-    the step-mode contract.
-
-    :param net: a network
-    :type net: nn.Module
-
-    :param step_mode: 's' (single-step) or 'm' (multi-step)
+    :param net: Network or submodule to configure.
+    :type net: torch.nn.Module
+    :param step_mode: ``"s"`` for one step or ``"m"`` for a sequence.
     :type step_mode: str
+    :raises ValueError: A module rejects the requested mode, for example
+        ``"s"`` on a ``MultiStepContainer``. Earlier changes remain in effect.
 
+    .. note::
 
-    :raises ValueError: Propagated if a module rejects the provided ``step_mode`` in its setter
+        If a module exposes ``step_mode`` without inheriting from
+        :class:`~spikingjelly.activation_based.base.StepModule`, this function
+        logs a warning and still attempts the assignment. The module may
+        validate the value itself.
     """
-    from ..layer import (
-        ElementWiseRecurrentContainer,
-        LinearRecurrentContainer,
-        MultiStepContainer,
-        SeqToANNContainer,
-        StepModeContainer,
-        TLastMultiStepContainer,
-        TLastSeqToANNContainer,
-    )
-
-    keep_step_mode_instance = (
-        StepModeContainer,
-        MultiStepContainer,
-        SeqToANNContainer,
-        TLastMultiStepContainer,
-        TLastSeqToANNContainer,
-        ElementWiseRecurrentContainer,
-        LinearRecurrentContainer,
-    )
-    # step_mode of sub-modules in keep_step_mode_instance will not be changed
-
-    modules = [net]
-    while modules:
-        m = modules.pop()
+    for m in _step_mode_modules(net):
         if hasattr(m, "step_mode"):
             if not isinstance(m, base.StepModule):
                 logger.warning(
@@ -274,120 +249,6 @@ def set_step_mode(net: nn.Module, step_mode: str):
                     step_mode,
                 )
             m.step_mode = step_mode
-        if not isinstance(m, keep_step_mode_instance):
-            modules.extend(reversed(tuple(m.children())))
-
-
-def set_backend(
-    net: nn.Module,
-    backend: str,
-    instance: Optional[Union[nn.Module, tuple[nn.Module]]] = None,
-):
-    r"""
-    **API Language** - :ref:`中文 <set_backend-cn>` | :ref:`English <set_backend-en>`
-
-    ----
-
-    .. _set_backend-cn:
-
-    * **中文**
-
-    将 ``net`` 中所有满足 ``isinstance(m, instance)`` 且具有 ``backend``
-    属性的模块后端设置为 ``backend``。
-
-    仅当目标模块的 ``supported_backends`` 包含给定 ``backend`` 时才会实际更新；
-    否则会记录告警并保留原有后端。若 ``instance`` 为 ``None``，则会检查所有具有
-    ``backend`` 属性的模块。
-
-    .. note::
-
-        许多神经元的 ``supported_backends`` 取决于当前的 ``step_mode``。例如
-        :class:`~spikingjelly.activation_based.neuron.LIFNode` 与
-        :class:`~spikingjelly.activation_based.neuron.IFNode` 仅在多步模式 ``'m'``
-        下支持 ``'triton'``；而
-        :class:`~spikingjelly.activation_based.neuron.ParametricLIFNode` 等神经元
-        的 ``'cupy'`` 也仅在 ``'m'`` 下可用。请先调用 :func:`set_step_mode`
-        再调用本函数；否则该后端会被拒绝并保留原有后端。
-
-    :param net: 一个神经网络
-    :type net: torch.nn.Module
-
-    :param backend: 使用哪个后端
-    :type backend: str
-
-    :param instance: 传给 ``isinstance`` 的筛选类型。满足该筛选且具有 ``backend`` 属性的模块后端会被检查。
-        若为 ``None`` ，则所有具有 ``backend`` 属性的模块都会被检查
-    :type instance: Optional[Union[nn.Module, tuple[nn.Module]]]
-
-
-    :raises Exception: 若目标模块在访问 ``supported_backends`` 或设置 ``backend`` 时抛出异常，则该异常会原样向上传播
-
-    ----
-
-    .. _set_backend-en:
-
-    * **English**
-
-    Set ``backend`` for all modules in ``net`` whose type matches ``instance``
-    and that expose a ``backend`` attribute.
-
-    The backend is updated only when ``backend`` is listed in the module's
-    ``supported_backends``. Otherwise, a warning is logged and the existing
-    backend is kept unchanged. If ``instance`` is ``None``, all modules with a
-    ``backend`` attribute are checked.
-
-    .. admonition:: Note
-        :class: note
-
-        ``supported_backends`` of many neurons depends on the current
-        ``step_mode``. For example,
-        :class:`~spikingjelly.activation_based.neuron.LIFNode` and
-        :class:`~spikingjelly.activation_based.neuron.IFNode` only offer
-        ``'triton'`` in multi-step mode ``'m'``, and some neurons such as
-        :class:`~spikingjelly.activation_based.neuron.ParametricLIFNode` also
-        restrict ``'cupy'`` to ``'m'``. Call :func:`set_step_mode` before this
-        function; otherwise the backend is rejected and the existing backend is
-        kept.
-
-    :param net: a network
-    :type net: torch.nn.Module
-
-    :param backend: the backend to be set
-    :type backend: str
-
-    :param instance: the type filter passed to ``isinstance``. Modules that
-        match this filter and have a ``backend`` attribute will be checked. If
-        ``None``, all modules with a ``backend`` attribute will be checked
-    :type instance: Optional[Union[nn.Module, tuple[nn.Module]]]
-
-
-    :raises Exception: Propagated if a target module raises while exposing ``supported_backends`` or assigning ``backend``
-    """
-    instance = (nn.Module,) if instance is None else instance
-    for m in net.modules():
-        if not isinstance(m, instance) or not hasattr(m, "backend"):
-            continue
-        if not isinstance(m, base.MemoryModule):
-            logger.warning(
-                "Trying to set the backend for {}, which is not a MemoryModule",
-                m,
-            )
-        supported_backends = m.supported_backends
-        if backend in supported_backends:
-            m.backend = backend
-        else:
-            logger.warning(
-                "{} does not support backend={} while step_mode={} "
-                "(supported_backends={}); it will continue using backend={}. "
-                "supported_backends can depend on step_mode, so call "
-                "set_step_mode() before set_backend() if the backend is only "
-                "available in another step mode",
-                m,
-                backend,
-                getattr(m, "step_mode", None),
-                supported_backends,
-                m.backend,
-            )
 
 
 def detach_net(net: nn.Module):
@@ -400,9 +261,9 @@ def detach_net(net: nn.Module):
 
     * **中文**
 
-    将 ``net`` 中各有状态模块与之前时间步的计算图断开。
+    将 ``net`` 及其子模块中的状态与之前时间步的计算图断开。
 
-    该函数会遍历 ``net.modules()`` 中的所有子模块；若某个子模块实现了
+    该函数遍历 ``net.modules()``，其中包括 ``net`` 本身。若某个模块实现了
     ``detach()`` 方法，则调用该方法。对于不是
     :class:`~spikingjelly.activation_based.base.MemoryModule` 但实现了
     ``detach()`` 的模块，此函数仍会调用 ``detach()``，同时记录告警。
@@ -419,11 +280,10 @@ def detach_net(net: nn.Module):
 
     * **English**
 
-    Detach stateful modules in ``net`` from the computation graphs of previous
-    time steps.
+    Detach temporal states in ``net`` and its children from previous time steps.
 
-    This function iterates over ``net.modules()`` and calls ``detach()`` on each
-    submodule that implements it. If a submodule is not an instance of
+    This function visits ``net`` itself and its descendants via ``net.modules()``
+    and calls ``detach()`` on each module that implements it. If a submodule is not an instance of
     :class:`~spikingjelly.activation_based.base.MemoryModule` but still defines
     ``detach()``, the function will still call it and emit a warning.
 

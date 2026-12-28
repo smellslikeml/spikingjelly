@@ -18,11 +18,11 @@ spikingjelly.datasets package
 
    .. code:: python
 
-      # 推荐 ✅
+      # 推荐
       from spikingjelly.datasets import DVS128Gesture
       from spikingjelly.datasets.utils import create_sub_dataset
 
-      # 旧的导入方式，不推荐 ❌
+      # 旧的导入方式，不推荐
       from spikingjelly.datasets.dvs128_gesture import DVS128Gesture
       from spikingjelly.datasets import create_sub_dataset
 
@@ -43,11 +43,11 @@ spikingjelly.datasets package
 
    .. code:: python
 
-      # Recommended ✅
+      # Recommended
       from spikingjelly.datasets import DVS128Gesture
       from spikingjelly.datasets.utils import create_sub_dataset
 
-      # Legacy import patterns, not recommended ❌
+      # Legacy import patterns, not recommended
       from spikingjelly.datasets.dvs128_gesture import DVS128Gesture
       from spikingjelly.datasets import create_sub_dataset
 
@@ -66,6 +66,7 @@ Datasets
    dvs128_gesture <spikingjelly.datasets.dvs128_gesture>
    es_imagenet <spikingjelly.datasets.es_imagenet>
    hardvs <spikingjelly.datasets.hardvs>
+   i2e <spikingjelly.datasets.i2e>
    n_caltech101 <spikingjelly.datasets.n_caltech101>
    n_mnist <spikingjelly.datasets.n_mnist>
    nav_gesture <spikingjelly.datasets.nav_gesture>

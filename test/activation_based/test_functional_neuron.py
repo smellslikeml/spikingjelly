@@ -1,10 +1,21 @@
-import inspect
+import copy
+import math
+import warnings
 
 import pytest
 import torch
 
-from spikingjelly.activation_based import functional, lava_exchange, neuron, surrogate
-from spikingjelly.activation_based.functional import neuron as functional_neuron
+from spikingjelly.activation_based import (
+    base,
+    functional,
+    lava_exchange,
+    layer,
+    neuron,
+    surrogate,
+)
+from spikingjelly.activation_based.ann2snn.recipes.sta_transformer import (
+    _STASpikeEncoder,
+)
 
 
 def _surrogate():
@@ -249,16 +260,13 @@ def test_complementary_lif_state_storage_reset_and_backend_contract():
     module.store_v_seq = True
     assert module.state_seqs is None
 
-    x_seq = torch.randn(2, 3, dtype=torch.float64)
+    x_seq = torch.randn(2, 2, 4, dtype=torch.float64)
     module(x_seq)
     assert module.v_seq is None
     assert module.v.shape == x_seq.shape[1:]
     assert module.m.shape == x_seq.shape[1:]
     assert module.v.dtype == x_seq.dtype
     assert module.m.dtype == x_seq.dtype
-    assert module.supported_backends == ("torch",)
-    with pytest.raises(NotImplementedError, match="not a supported backend"):
-        neuron.ComplementaryLIFNode(backend="triton")
 
 
 def test_complementary_lif_single_step_ignores_store_v_seq():
@@ -336,6 +344,97 @@ def test_materialize_states_is_pure():
 
     assert module.v == 0.0
     assert torch.equal(states[0], torch.zeros_like(x))
+
+
+@pytest.mark.parametrize("step_mode", ["s", "m"])
+@pytest.mark.parametrize(
+    "build_module",
+    [
+        neuron.IFNode,
+        neuron.LIFNode,
+        neuron.ParametricLIFNode,
+        neuron.HalfThresholdIFNode,
+        neuron.ComplementaryLIFNode,
+        neuron.CUBALIFNode,
+        neuron.IzhikevichNode,
+        neuron.RAFNode,
+        layer.SynapseFilter,
+        neuron.ActivationAwareIFNode,
+        pytest.param(lambda: neuron.STBIFNode(0.25, level=8, sym=True), id="STBIFNode"),
+        pytest.param(lambda: lava_exchange.CubaLIFNode(0.5, 0.5), id="CubaLIFNode"),
+        pytest.param(
+            lambda: _STASpikeEncoder(torch.full((3,), 0.25)), id="_STASpikeEncoder"
+        ),
+    ],
+)
+def test_state_shape_change_requires_reset(build_module, step_mode):
+    node = build_module()
+    node.step_mode = step_mode
+    reference = copy.deepcopy(node)
+    first = torch.ones(4, 3) if step_mode == "s" else torch.ones(2, 4, 3)
+    changed = torch.ones(2, 3) if step_mode == "s" else torch.ones(3, 2, 3)
+    node(first)
+    states = tuple(node.memories())
+    with pytest.raises(ValueError, match="state shape.*reset_net"):
+        node(changed)
+    assert all(a is b for a, b in zip(states, node.memories(), strict=True))
+    functional.reset_net(node)
+    torch.testing.assert_close(node(changed), reference(changed))
+    for actual, expected in zip(node.memories(), reference.memories(), strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "node_type,state_name",
+    [
+        (neuron.IzhikevichNode, "w"),
+        (neuron.RAFNode, "u"),
+        (neuron.ComplementaryLIFNode, "m"),
+        (neuron.CUBALIFNode, "c"),
+    ],
+)
+def test_secondary_state_shape_is_not_silently_reinitialized(node_type, state_name):
+    node = node_type()
+    node(torch.ones(4, 3))
+    setattr(node, state_name, torch.ones(2, 3))
+    states = tuple(node.memories())
+    with pytest.raises(ValueError, match="state shape.*reset_net"):
+        node(torch.ones(4, 3))
+    assert all(a is b for a, b in zip(states, node.memories(), strict=True))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("family", ["if", "lif", "plif"])
+@pytest.mark.parametrize("profile", ["custom_surrogate", "float64"])
+def test_forced_torch_reference_profile_matches_cpu(family, profile, monkeypatch):
+    import importlib
+
+    package = importlib.import_module(
+        f"spikingjelly._ops.{'if_' if family == 'if' else family}"
+    )
+    monkeypatch.setattr(package._selection, "_requested", "torch")
+    dtype = torch.float64 if profile == "float64" else torch.float32
+    spike = torch.sigmoid if profile == "custom_surrogate" else _surrogate()
+    x = torch.randn(3, 2, 7, device="cuda", dtype=dtype, requires_grad=True)
+    v = torch.randn(2, 7, device="cuda", dtype=dtype, requires_grad=True)
+    cpu = [value.detach().cpu().requires_grad_() for value in (x, v)]
+    function = getattr(functional, f"{family}_multi_step")
+    kwargs = {"surrogate_function": spike, "store_v_seq": True}
+    if family == "plif":
+        decay = torch.tensor(0.4, device="cuda", dtype=dtype, requires_grad=True)
+        cpu_decay = decay.detach().cpu().requires_grad_()
+        actual = function(x, v, decay, **kwargs)
+        expected = function(*cpu, cpu_decay, **kwargs)
+        inputs = (x, v, decay)
+        cpu.append(cpu_decay)
+    else:
+        actual = function(x, v, **kwargs)
+        expected = function(*cpu, **kwargs)
+        inputs = (x, v)
+    gradients = torch.autograd.grad(sum(value.sum() for value in actual), inputs)
+    cpu_gradients = torch.autograd.grad(sum(value.sum() for value in expected), cpu)
+    for got, want in zip((*actual, *gradients), (*expected, *cpu_gradients)):
+        torch.testing.assert_close(got.cpu(), want)
 
 
 def test_plif_step_matches_module_and_parameter_gradient():
@@ -463,6 +562,7 @@ def test_store_v_seq_accumulates_across_single_steps_until_reset(node_type):
     node_s(x_seq[2])
     torch.testing.assert_close(node_s.v_seq, node_s.v.unsqueeze(0))
 
+    node_s.reset()
     node_s(torch.rand(5, 3))
     assert node_s.v_seq.shape == (1, 5, 3)
     torch.testing.assert_close(node_s.v_seq, node_s.v.unsqueeze(0))
@@ -805,6 +905,82 @@ def test_lava_cuba_lif_step_matches_norm_free_module():
     _assert_close(voltage_next, module.voltage_state)
 
 
+def test_lava_broadcast_decay_gradient_is_reduced_per_parameter():
+    x = torch.tensor([[0.25, -0.5], [0.5, 0.25]])
+    state = torch.tensor([[2.0, -1.0], [1.0, -2.0]])
+    decay = torch.tensor([1024.0, 2048.0], requires_grad=True)
+    result = lava_exchange.LeakyIntegratorStep.apply(x, decay, state, 4096)
+
+    torch.testing.assert_close(
+        result, torch.tensor([[1.75, -1.0], [1.25, -0.75]]), rtol=0, atol=0
+    )
+    result.backward(torch.tensor([[3.0, -2.0], [1.0, 4.0]]))
+    torch.testing.assert_close(
+        decay.grad, torch.tensor([-7.0, 6.0]) / 4096, rtol=0, atol=0
+    )
+
+
+def test_lava_cuba_tensor_decays_are_copied_without_warning():
+    current_decay = torch.tensor([0.125, 0.25])
+    voltage_decay = torch.tensor([0.25, 0.5])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        node = lava_exchange.CubaLIFNode(
+            current_decay=current_decay, voltage_decay=voltage_decay
+        )
+
+    torch.testing.assert_close(node.current_decay, current_decay * node.p_scale)
+    torch.testing.assert_close(node.voltage_decay, voltage_decay * node.p_scale)
+
+
+@pytest.mark.parametrize("step_mode", ["s", "m"])
+@pytest.mark.parametrize("tensor_decay", [False, True])
+def test_lava_cuba_decay_gradients_do_not_require_input_gradients(
+    step_mode, tensor_decay
+):
+    current_decay = torch.tensor([0.125, 0.25, 0.375]) if tensor_decay else 0.25
+    voltage_decay = torch.tensor([0.25, 0.5, 0.75]) if tensor_decay else 0.5
+    node = lava_exchange.CubaLIFNode(
+        current_decay=current_decay,
+        voltage_decay=voltage_decay,
+        requires_grad=True,
+        step_mode=step_mode,
+    )
+    node.current_state = torch.full((2, 3), 0.75)
+    node.voltage_state = torch.full((2, 3), 0.25)
+    reference = copy.deepcopy(node)
+    shape = (3, 2, 3) if step_mode == "m" else (2, 3)
+    x = torch.linspace(0.3, 0.7, math.prod(shape)).reshape(shape)
+
+    result = node(x)
+    expected = reference(x.clone().requires_grad_())
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        node.current_state, reference.current_state, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        node.voltage_state, reference.voltage_state, rtol=0, atol=0
+    )
+
+    for module, spikes in ((node, result), (reference, expected)):
+        (
+            spikes.sum()
+            + module.current_state.square().mean()
+            + module.voltage_state.square().mean()
+        ).backward()
+
+    for name in ("current_decay", "voltage_decay"):
+        parameter = getattr(node, name)
+        gradient = parameter.grad
+        assert gradient is not None
+        assert gradient.shape == parameter.shape
+        assert torch.isfinite(gradient).all()
+        assert torch.count_nonzero(gradient) > 0
+        torch.testing.assert_close(
+            gradient, getattr(reference, name).grad, rtol=0, atol=0
+        )
+
+
 def test_cuba_sequence_caches_are_not_functional_states():
     module = lava_exchange.CubaLIFNode(
         current_decay=0.25,
@@ -829,6 +1005,30 @@ def test_cuba_sequence_caches_are_not_functional_states():
             torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_cuba_replay_restores_both_traces(fail):
+    node = lava_exchange.CubaLIFNode(
+        0.25, 0.5, step_mode="m", store_v_seq=True, store_i_seq=True
+    )
+    initial = tuple(base.extract_memories(node))
+    node(torch.ones(3, 2, 4))
+    voltage, current = node.v_seq, node.i_seq
+    replay = base.to_functional_forward(node)
+    inputs = (torch.zeros(2, 2, 4),)
+
+    def fail_after_forward(*args):
+        raise RuntimeError("hook failed")
+
+    if fail:
+        node.register_forward_hook(fail_after_forward)
+        with pytest.raises(RuntimeError, match="hook failed"):
+            replay(inputs, initial)
+    else:
+        replay(inputs, initial)
+    assert node.v_seq is voltage
+    assert node.i_seq is current
+
+
 def test_cuba_store_v_seq_accumulates_across_single_steps_until_reset():
     x_seq = torch.rand(4, 2, 3) + 0.5
     node_s = lava_exchange.CubaLIFNode(
@@ -846,6 +1046,9 @@ def test_cuba_store_v_seq_accumulates_across_single_steps_until_reset():
     torch.testing.assert_close(node_s.voltage_state, node_m.voltage_state)
     assert node_s.i_seq is None
 
+    with pytest.raises(ValueError, match="call reset_net"):
+        node_s(torch.rand(5, 3))
+    node_s.reset()
     node_s(torch.rand(5, 3))
     assert node_s.v_seq.shape == (1, 5, 3)
     torch.testing.assert_close(node_s.v_seq, node_s.voltage_state.unsqueeze(0))
@@ -885,7 +1088,6 @@ def test_flexsn_sequence_cache_is_not_a_functional_state():
         core,
         num_states=1,
         step_mode="m",
-        backend="torch",
         store_state_seqs=True,
     )
     x_seq = torch.randn(3, 2, 4)
@@ -927,6 +1129,12 @@ def test_activation_aware_if_step_matches_module():
 
     _assert_close(spike, module_spike)
     _assert_close(v_next, module.v)
+
+
+@pytest.mark.parametrize("k", [0, -1])
+def test_sliding_psn_rejects_nonpositive_order(k):
+    with pytest.raises(ValueError, match="k must be positive"):
+        neuron.SlidingPSN(k=k)
 
 
 def test_sliding_psn_step_matches_module():
@@ -974,6 +1182,88 @@ def test_sliding_psn_multi_step_gemm_follows_parameter_dtype(dtype):
         module.reset()
         single_step = torch.stack([module(x) for x in x_seq])
         torch.testing.assert_close(single_step, multi_step)
+
+
+@pytest.mark.parametrize("k", [1, 3, 6])
+@pytest.mark.parametrize("split_size", [1, 2, 4])
+def test_sliding_psn_multi_step_resumes_from_queue(k, split_size):
+    # Regression: multi-step calls neither read nor updated the queue, so the
+    # first k - 1 outputs of every chunk ignored the previous inputs.
+    x_seq = torch.randn(9, 2, 3, dtype=torch.float64)
+
+    def run(step_mode, forward):
+        module = neuron.SlidingPSN(k=k, surrogate_function=_surrogate()).double()
+        module.step_mode = step_mode
+        x = x_seq.clone().requires_grad_()
+        y = forward(module, x)
+        (y * torch.arange(y.numel()).view_as(y)).sum().backward()
+        queue = torch.stack(list(module.queue))
+        return y, x.grad, module.weight.grad, module.bias.grad, queue
+
+    def step_by_step(module, x):
+        return torch.stack([module(x_t) for x_t in x])
+
+    def chunked(module, x):
+        return functional.chunk_multi_step_forward(split_size, x, module)
+
+    expected = run("s", step_by_step)
+    for actual in (run("m", lambda module, x: module(x)), run("m", chunked)):
+        for a, e in zip(actual, expected, strict=True):
+            _assert_close(a, e)
+
+
+def test_sliding_psn_switches_step_mode_within_a_sequence():
+    x_seq = torch.randn(9, 2, 3, dtype=torch.float64)
+    module = neuron.SlidingPSN(k=3, surrogate_function=_surrogate()).double()
+    expected = torch.stack([module(x) for x in x_seq])
+
+    module.reset()
+    outputs = [module(x_seq[0])[None]]
+    module.step_mode = "m"
+    outputs.append(module(x_seq[1:5]))
+    module.step_mode = "s"
+    outputs += [module(x)[None] for x in x_seq[5:]]
+    _assert_close(torch.cat(outputs), expected)
+
+    module.reset()
+    assert not module.queue
+    module.step_mode = "m"
+    _assert_close(module(x_seq), expected)
+
+
+@pytest.mark.parametrize("split_size", [1, 2, 4])
+def test_sliding_psn_queue_releases_expired_inputs(split_size):
+    module = neuron.SlidingPSN(k=3, surrogate_function=_surrogate(), step_mode="m")
+    chunks = [torch.randn(split_size, 2, 3, requires_grad=True) for _ in range(5)]
+    for x in chunks:
+        module(x)
+
+    module(chunks[0][:0])
+    assert len(module.queue) == 3
+    grads = torch.autograd.grad(
+        torch.stack(list(module.queue)).sum(), chunks, allow_unused=True
+    )
+    # Unused means that the queue no longer holds the graph of the chunk.
+    in_window = [5 - i <= math.ceil(3 / split_size) for i in range(5)]
+    assert [grad is not None for grad in grads] == in_window
+
+
+def test_sliding_psn_gradient_crosses_chunks_until_detach():
+    x = torch.randn(4, 2, 3, dtype=torch.float64, requires_grad=True)
+    module = neuron.SlidingPSN(
+        k=3, surrogate_function=_surrogate(), step_mode="m"
+    ).double()
+
+    module(x[:2])
+    (grad,) = torch.autograd.grad(module(x[2:]).sum(), x)
+    assert (grad[:2] != 0).all()
+
+    module.reset()
+    module(x[:2])
+    module.detach()
+    (grad,) = torch.autograd.grad(module(x[2:]).sum(), x)
+    assert (grad[:2] == 0).all()
+    assert (grad[2:] != 0).all()
 
 
 def test_masked_psn_step_matches_module_sequence():
@@ -1064,6 +1354,46 @@ def test_gated_lif_step_matches_module_sequence():
     _assert_close(module.v, v)
 
 
+def test_stbif_sequence_resumes_from_two_states_without_mutating_inputs():
+    x = torch.tensor([[0.75], [-0.5], [2.0], [0.0], [-3.0], [0.0]])
+    q = torch.tensor([0.5])
+    acc_q = torch.tensor([0.0])
+    parameters = tuple(torch.tensor(v) for v in (1.0, 2.0, -2.0))
+
+    out, q_next, acc_next = functional.stbif_multi_step(x, q, acc_q, *parameters)
+    torch.testing.assert_close(
+        out, torch.tensor([[1.0], [-1.0], [1.0], [1.0], [-1.0], [-1.0]])
+    )
+    torch.testing.assert_close(q_next, torch.tensor([-0.25]))
+    torch.testing.assert_close(acc_next, torch.tensor([0.0]))
+    torch.testing.assert_close(q, torch.tensor([0.5]))
+    torch.testing.assert_close(acc_q, torch.tensor([0.0]))
+
+    first, q_mid, acc_mid = functional.stbif_multi_step(x[:3], q, acc_q, *parameters)
+    last, q_final, acc_final = functional.stbif_multi_step(
+        x[3:], q_mid, acc_mid, *parameters
+    )
+    torch.testing.assert_close(torch.cat((first, last)), out)
+    torch.testing.assert_close(q_final, q_next)
+    torch.testing.assert_close(acc_final, acc_next)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_stbif_reference_promotes_low_precision_residual(dtype):
+    x = torch.tensor([[0.5, -0.5], [0.0, 0.0]], dtype=dtype)
+    q = torch.full_like(x[0], 0.5)
+    acc_q = torch.zeros_like(q)
+    parameters = tuple(torch.tensor(v) for v in (0.25, 3.0, -4.0))
+
+    out, q_next, acc_next = functional.stbif_multi_step(x, q, acc_q, *parameters)
+
+    torch.testing.assert_close(
+        out, torch.tensor([[0.25, -0.25], [0.25, -0.25]], dtype=dtype)
+    )
+    torch.testing.assert_close(q_next, torch.tensor([0.5, 0.5], dtype=torch.float32))
+    torch.testing.assert_close(acc_next, torch.tensor([2.0, -2.0], dtype=dtype))
+
+
 def _stbif_reference(x, q, acc_q, threshold, pos_max, neg_min):
     normalized = x / threshold
     q_next = q + normalized
@@ -1073,7 +1403,7 @@ def _stbif_reference(x, q, acc_q, threshold, pos_max, neg_min):
     acc_q_next = acc_q + current
     q_next = torch.where(positive, q_next - 1, q_next)
     q_next = torch.where(negative, q_next + 1, q_next)
-    return current * threshold, q_next, acc_q_next, current
+    return current * threshold, q_next, acc_q_next
 
 
 def test_stbif_step_matches_reference_sequence():
@@ -1094,27 +1424,565 @@ def test_stbif_step_matches_reference_sequence():
         q_ref, acc_q_ref = step[1:3]
 
 
-def test_multi_step_names_identify_independent_sequence_paths():
-    backend_suffixes = ("_cupy", "_triton")
-    for name in functional_neuron.__all__:
-        if "_multi_step" in name:
-            assert name.endswith(backend_suffixes), name
+@pytest.mark.parametrize(
+    "node_type", [neuron.IFNode, neuron.LIFNode, neuron.ParametricLIFNode]
+)
+def test_multistep_trajectory_uses_sequence_operator_and_preserves_gradients(
+    node_type, monkeypatch
+):
+    import copy
+
+    torch.manual_seed(73)
+    node = node_type(step_mode="m", store_v_seq=True)
+    reference = copy.deepcopy(node)
+    reference.step_mode = "s"
+    x = torch.rand(4, 2, 3, requires_grad=True)
+    xr = x.detach().clone().requires_grad_()
+    v = torch.rand(2, 3, requires_grad=True)
+    vr = v.detach().clone().requires_grad_()
+    node.v, reference.v = v, vr
+    spikes = torch.stack([reference(step) for step in xr])
+
+    name = {
+        neuron.IFNode: "if_multi_step",
+        neuron.LIFNode: "lif_multi_step",
+        neuron.ParametricLIFNode: "plif_multi_step",
+    }[node_type]
+    entry = getattr(functional, name)
+    shapes = []
+
+    def observe(sequence, *args, **kwargs):
+        shapes.append(sequence.shape)
+        return entry(sequence, *args, **kwargs)
+
+    monkeypatch.setattr(functional, name, observe)
+    actual = node(x)
+    assert shapes == [x.shape]
+    for got, want in (
+        (actual, spikes),
+        (node.v, reference.v),
+        (node.v_seq, reference.v_seq),
+    ):
+        torch.testing.assert_close(got, want)
+    inputs = (x, v, node.w) if node_type is neuron.ParametricLIFNode else (x, v)
+    refs = (xr, vr, reference.w) if node_type is neuron.ParametricLIFNode else (xr, vr)
+    got = torch.autograd.grad(actual.sum() + node.v.sum() + node.v_seq.sum(), inputs)
+    want = torch.autograd.grad(
+        spikes.sum() + reference.v.sum() + reference.v_seq.sum(), refs
+    )
+    for g, r in zip(got, want, strict=True):
+        torch.testing.assert_close(g, r)
 
 
-def test_functional_neuron_exports():
-    for name in functional_neuron.__all__:
-        assert getattr(functional, name) is getattr(functional_neuron, name)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("layout", ["contiguous", "transpose", "expand"])
+@pytest.mark.parametrize("alpha", [1.0, 2.0])
+@pytest.mark.parametrize("tau", [2.0, 3.7])
+def test_clif_triton_matches_torch_states_and_all_gradients(
+    dtype, layout, alpha, tau, monkeypatch
+):
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    monkeypatch.setattr(_selection, "_selections", {})
+    torch.manual_seed(261014)
+    shape = (1, 31) if layout == "expand" else (7, 31)
+    inputs = [torch.randn(shape, device="cuda", dtype=dtype) for _ in range(3)]
+    actual_inputs = [x.clone().requires_grad_() for x in inputs]
+    reference_inputs = [x.clone().requires_grad_() for x in inputs]
+
+    def view(x):
+        if layout == "transpose":
+            return x.t()
+        if layout == "expand":
+            return x.expand(7, -1)
+        return x
+
+    spike_function = surrogate.Rect(alpha=alpha)
+    actual = tuple(map(view, actual_inputs))
+    reference = tuple(map(view, reference_inputs))
+    actual_outputs, reference_outputs = [], []
+    for _ in range(6):
+        actual = functional.clif_step(*actual, tau, 1.0, spike_function)
+        reference = clif_reference.step(*reference, tau, 1.0, spike_function)
+        actual_outputs.extend(actual)
+        reference_outputs.extend(reference)
+    weights = [torch.randn_like(x) for x in actual_outputs]
+    ag = torch.autograd.grad(
+        sum((x * w).sum() for x, w in zip(actual_outputs, weights)), actual_inputs
+    )
+    rg = torch.autograd.grad(
+        sum((x * w).sum() for x, w in zip(reference_outputs, weights)), reference_inputs
+    )
+    rtol, atol = (
+        (1e-6, 1e-6)
+        if dtype == torch.float32
+        else (1e-3, 1e-5)
+        if dtype == torch.float16
+        else (1.6e-2, 1e-5)
+    )
+    for index, (a, r) in enumerate(zip(actual_outputs, reference_outputs)):
+        torch.testing.assert_close(a, r, rtol=rtol, atol=atol)
+        if index % 3 == 0:
+            torch.testing.assert_close(a, r, rtol=0, atol=0)
+    for a, r in zip(ag, rg):
+        torch.testing.assert_close(a, r, rtol=rtol, atol=atol)
+    assert (
+        functional.neuron_implementation("clif", torch.device("cuda"))["implementation"]
+        == "triton"
+    )
 
 
-def test_functional_neuron_public_api_documentation():
-    for name in functional_neuron.__all__:
-        function = getattr(functional_neuron, name)
-        signature = inspect.signature(function)
-        assert signature.return_annotation is not inspect.Signature.empty, name
-        assert all(
-            parameter.annotation is not inspect.Parameter.empty
-            for parameter in signature.parameters.values()
-        ), name
-        doc = inspect.getdoc(function)
-        assert f".. _{name}-cn:" in doc, name
-        assert f".. _{name}-en:" in doc, name
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize("create_graph", [False, True])
+def test_clif_fused_higher_order_matches_standard_surrogates(
+    monkeypatch,
+    create_graph,
+):
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    monkeypatch.setattr(_selection, "_selections", {})
+    for spike in (surrogate.Rect(), surrogate.ATan(), surrogate.Sigmoid()):
+        inputs = [torch.tensor([0.5, 1.5, -0.2], device="cuda", requires_grad=True)]
+        inputs += [torch.zeros_like(inputs[0], requires_grad=True) for _ in range(2)]
+        reference = [x.detach().clone().requires_grad_() for x in inputs]
+        actual = functional.clif_step(*inputs, 3.7, 1.0, spike)
+        expected = clif_reference.step(*reference, 3.7, 1.0, spike)
+        ga = torch.autograd.grad(
+            sum(x.square().sum() for x in actual), inputs, create_graph=create_graph
+        )
+        gr = torch.autograd.grad(
+            sum(x.square().sum() for x in expected),
+            reference,
+            create_graph=create_graph,
+        )
+        for a, r in zip(actual + ga, expected + gr):
+            torch.testing.assert_close(a, r)
+        if create_graph:
+            gga = torch.autograd.grad(sum(x.sum() for x in ga), inputs)
+            ggr = torch.autograd.grad(sum(x.sum() for x in gr), reference)
+            for a, r in zip(gga, ggr):
+                torch.testing.assert_close(a, r)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_clif_triton_module_reset_state_and_graph(monkeypatch):
+    from spikingjelly._ops.clif import _selection
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    monkeypatch.setattr(_selection, "_selections", {})
+    node = neuron.ComplementaryLIFNode(step_mode="m", store_state_seqs=True).cuda()
+    x = torch.rand(6, 2, 31, device="cuda", requires_grad=True)
+    first = node(x)
+    first.sum().backward()
+    assert node.state_seqs[0].shape == x.shape
+    functional.reset_net(node)
+    assert node.v == node.m == 0.0 and node.state_seqs is None
+    torch.testing.assert_close(node(x), first)
+    functional.reset_net(node)
+    with torch.no_grad():
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                node(x)
+                functional.reset_net(node)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = node(x)
+            functional.reset_net(node)
+        graph.replay()
+        torch.testing.assert_close(captured, first)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_clif_triton_empty_outputs_and_unsupported_profile(monkeypatch):
+    from spikingjelly._ops.clif import _selection
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    monkeypatch.setattr(_selection, "_selections", {})
+    inputs = [torch.empty(0, device="cuda", requires_grad=True) for _ in range(3)]
+    outputs = functional.clif_step(*inputs, 2.0, 1.0, surrogate.Rect())
+    gradients = torch.autograd.grad(sum(x.sum() for x in outputs), inputs)
+    assert all(x.numel() == 0 for x in outputs + gradients)
+    with pytest.raises(RuntimeError, match="matching CUDA"):
+        functional.clif_step(*(x.double() for x in inputs), 2.0, 1.0, surrogate.Rect())
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_clif_compile_preserves_reference_contract(device_type, monkeypatch):
+    if device_type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", "auto")
+    inputs = [
+        torch.randn(7, 31, device=device_type, requires_grad=True) for _ in range(3)
+    ]
+    reference = [x.detach().clone().requires_grad_() for x in inputs]
+    spike = surrogate.Rect()
+
+    def step(x, v, m):
+        return functional.clif_step(x, v, m, 2.0, 1.0, spike)
+
+    actual = torch.compile(step, backend="aot_eager", fullgraph=True)(*inputs)
+    expected = clif_reference.step(*reference, 2.0, 1.0, spike)
+    ga = torch.autograd.grad(sum(x.sum() for x in actual), inputs)
+    gr = torch.autograd.grad(sum(x.sum() for x in expected), reference)
+    for a, r in zip(actual + ga, expected + gr):
+        torch.testing.assert_close(a, r)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("accelerator_available", [False, True])
+def test_clif_auto_selects_available_training_and_inference(
+    monkeypatch, accelerator_available
+):
+    import importlib
+
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", "auto")
+    monkeypatch.setattr(_selection, "_selections", {})
+    if not accelerator_available:
+        import_module = importlib.import_module
+
+        def without_accelerators(name, package=None):
+            if package == "spikingjelly._ops.clif" and name in (".triton", ".native"):
+                raise ImportError("Accelerator unavailable for fallback regression")
+            return import_module(name, package)
+
+        monkeypatch.setattr(importlib, "import_module", without_accelerators)
+    for training in (False, True):
+        with torch.set_grad_enabled(training):
+            inputs = [
+                torch.randn(2, 31, device="cuda", requires_grad=training)
+                for _ in range(3)
+            ]
+            refs = [x.detach().clone().requires_grad_(training) for x in inputs]
+            actual = functional.clif_step(*inputs, 2.0, 1.0, surrogate.Rect())
+            expected = clif_reference.step(*refs, 2.0, 1.0, surrogate.Rect())
+            assert functional.neuron_implementation("clif", inputs[0].device)[
+                "implementation"
+            ] == ("triton" if accelerator_available else "torch")
+            for a, e in zip(actual, expected):
+                torch.testing.assert_close(a, e)
+            if training:
+                ga = torch.autograd.grad(sum(x.sum() for x in actual), inputs)
+                gr = torch.autograd.grad(sum(x.sum() for x in expected), refs)
+                for a, e in zip(ga, gr):
+                    torch.testing.assert_close(a, e)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_clif_custom_surrogate_keeps_reference_or_rejects_explicit_fusion(monkeypatch):
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    inputs = [torch.randn(2, 31, device="cuda", requires_grad=True) for _ in range(3)]
+    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    monkeypatch.setattr(_selection, "_requested", "auto")
+    actual = functional.clif_step(*inputs, 2.0, 1.0, torch.sigmoid)
+    expected = clif_reference.step(*refs, 2.0, 1.0, torch.sigmoid)
+    ga = torch.autograd.grad(sum(x.sum() for x in actual), inputs, create_graph=True)
+    gr = torch.autograd.grad(sum(x.sum() for x in expected), refs, create_graph=True)
+    for a, e in zip(actual + ga, expected + gr):
+        torch.testing.assert_close(a, e, rtol=0, atol=0)
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    with pytest.raises(RuntimeError, match="supported surrogate"):
+        functional.clif_step(*inputs, 2.0, 1.0, torch.sigmoid)
+
+
+@pytest.mark.parametrize("requested", ["auto", "torch", "triton", "cuda"])
+def test_clif_diagnostics_reject_explicit_unsupported_profile(requested, monkeypatch):
+    from spikingjelly._ops.clif import _selection
+
+    monkeypatch.setattr(_selection, "_requested", requested)
+    monkeypatch.setattr(torch.version, "hip", "test")
+    execution = "eager"
+    if requested in ("auto", "torch"):
+        assert (
+            functional.neuron_implementation(
+                "clif", torch.device("cuda:0"), execution=execution
+            )["implementation"]
+            == "torch-reference"
+        )
+    else:
+        with pytest.raises(RuntimeError, match="cannot run this execution profile"):
+            functional.neuron_implementation(
+                "clif", torch.device("cuda:0"), execution=execution
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "surrogate_class",
+    [
+        surrogate.Sigmoid,
+        surrogate.ATan,
+        surrogate.PiecewiseQuadratic,
+        surrogate.PiecewiseExp,
+        surrogate.SoftSign,
+        surrogate.SuperSpike,
+        surrogate.Erf,
+    ],
+)
+def test_clif_fused_configurable_surrogate(dtype, surrogate_class, monkeypatch):
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    monkeypatch.setattr(_selection, "_selections", {})
+    torch.manual_seed(31)
+    inputs = [
+        torch.randn(3, 47, device="cuda", dtype=dtype, requires_grad=True)
+        for _ in range(3)
+    ]
+    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    spike = surrogate_class(alpha=1.3)
+    actual = functional.clif_step(*inputs, 3.7, 1.0, spike)
+    expected = clif_reference.step(*refs, 3.7, 1.0, spike)
+    weights = [torch.randn_like(x) for x in actual]
+    ga = torch.autograd.grad(actual, inputs, weights)
+    gr = torch.autograd.grad(expected, refs, weights)
+    rtol, atol = (
+        (1e-6, 1e-6)
+        if dtype == torch.float32
+        else (1e-3, 1e-5)
+        if dtype == torch.float16
+        else (1.6e-2, 1e-5)
+    )
+    for a, r in zip(actual + ga, expected + gr):
+        torch.testing.assert_close(a, r, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_clif_sigmoid_preserves_representable_positive_tail(monkeypatch, dtype):
+    from spikingjelly._ops.clif import _selection
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    monkeypatch.setattr(_selection, "_selections", {})
+    x = torch.tensor([8.0], device="cuda", dtype=dtype, requires_grad=True)
+    reference = x.detach().clone().requires_grad_()
+    zero = torch.zeros_like(x)
+    spike = surrogate.Sigmoid(alpha=1.3)
+    actual = functional.clif_step(x, zero, zero, 3.7, 1.0, spike)[0]
+    expected = spike(reference - 1.0)
+    (actual_grad,) = torch.autograd.grad(actual.sum(), x)
+    (expected_grad,) = torch.autograd.grad(expected.sum(), reference)
+    assert expected_grad.item() > 0
+    assert actual_grad.item() > 0
+    torch.testing.assert_close(
+        actual_grad,
+        expected_grad,
+        rtol=1e-3 if dtype == torch.float16 else 1.6e-2,
+        atol=0,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_clif_fused_sigmoid_preserves_symmetric_tail_gradients(dtype, monkeypatch):
+    from spikingjelly._ops.clif import _selection
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    monkeypatch.setattr(_selection, "_selections", {})
+    z = torch.tensor([-5.0, -3.0, -2.0, 0.0, 2.0, 3.0, 5.0], device="cuda", dtype=dtype)
+    x = z.clone().requires_grad_()
+    states = [torch.zeros_like(x) for _ in range(2)]
+    spike = functional.clif_step(x, *states, 2.0, 0.0, surrogate.Sigmoid())[0]
+    grad = torch.autograd.grad(spike.sum(), x)[0]
+    exp_u = torch.exp(-4 * z.double().abs())
+    expected = (4 * exp_u / (1 + exp_u).square()).to(dtype)
+    torch.testing.assert_close(
+        grad, expected, rtol=0.01 if dtype == torch.bfloat16 else 0.002, atol=0
+    )
+    torch.testing.assert_close(grad, grad.flip(0), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_clif_fused_rect_endpoints_and_heaviside_gradients(monkeypatch, dtype):
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    monkeypatch.setattr(_selection, "_selections", {})
+    for spike in (surrogate.Rect(alpha=1.3), surrogate.heaviside):
+        inputs = [
+            torch.tensor(
+                [-0.5 / 1.3, 0.5 / 1.3, 0.0],
+                device="cuda",
+                dtype=dtype,
+                requires_grad=True,
+            )
+        ]
+        inputs += [torch.zeros_like(inputs[0], requires_grad=True) for _ in range(2)]
+        refs = [x.detach().clone().requires_grad_() for x in inputs]
+        actual = functional.clif_step(*inputs, 2.0, 0.0, spike)
+        expected = clif_reference.step(*refs, 2.0, 0.0, spike)
+        assert actual[0].requires_grad == expected[0].requires_grad
+        ga = torch.autograd.grad(sum(x.sum() for x in actual), inputs)
+        gr = torch.autograd.grad(sum(x.sum() for x in expected), refs)
+        for a, r in zip(actual + ga, expected + gr):
+            torch.testing.assert_close(a, r)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("implementation", ["triton", "torch"])
+def test_clif_registered_opcheck_and_inductor(monkeypatch, implementation):
+    from spikingjelly._ops.clif import _forward, _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", implementation)
+    monkeypatch.setattr(_selection, "_selections", {})
+    monkeypatch.setattr(_selection, "_compiled_selections", {})
+    inputs = [torch.randn(3, 47, device="cuda", requires_grad=True) for _ in range(3)]
+    x, v, m = inputs
+    torch.library.opcheck(_forward, (x, v, v, m, 2.0, 1.0, 1.0, 7))
+    spike = surrogate.Rect()
+
+    def step(x, v, m):
+        return functional.clif_step(x, v, m, 2.0, 1.0, spike)
+
+    actual = torch.compile(step, fullgraph=True)(*inputs)
+    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    expected = clif_reference.step(*refs, 2.0, 1.0, spike)
+    ga = torch.autograd.grad(sum(x.sum() for x in actual), inputs)
+    gr = torch.autograd.grad(sum(x.sum() for x in expected), refs)
+    for a, r in zip(actual + ga, expected + gr):
+        torch.testing.assert_close(a, r)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("create_graph", [False, True])
+def test_clif_spike_only_loss_preserves_unused_complementary_state(
+    monkeypatch, create_graph
+):
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    inputs = [torch.randn(2, 31, device="cuda", requires_grad=True) for _ in range(3)]
+    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    spike = surrogate.Sigmoid()
+    actual = functional.clif_step(*inputs, 2.0, 1.0, spike)[0]
+    expected = clif_reference.step(*refs, 2.0, 1.0, spike)[0]
+    ga = torch.autograd.grad(
+        actual.sum(), inputs, allow_unused=True, create_graph=create_graph
+    )
+    gr = torch.autograd.grad(
+        expected.sum(), refs, allow_unused=True, create_graph=create_graph
+    )
+    assert ga[2] is gr[2] is None
+    for a, r in zip(ga[:2], gr[:2]):
+        torch.testing.assert_close(a, r)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_clif_fused_offsets_beyond_int32(monkeypatch):
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    if torch.cuda.mem_get_info()[0] < 64 * 1024**3:
+        pytest.skip("CLIF large-offset validation requires 64 GiB free CUDA memory")
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    n = 2**31 + 17
+    x = torch.zeros(n, device="cuda", dtype=torch.float16, requires_grad=True)
+    v = torch.zeros_like(x, requires_grad=True)
+    m = torch.zeros_like(x, requires_grad=True)
+    with torch.no_grad():
+        x[-1] = 1
+    spike, voltage, complementary = functional.clif_step(
+        x, v, m, 2.0, 1.0, surrogate.Rect()
+    )
+    with torch.no_grad():
+        expected = clif_reference.step(
+            x[-2:], v[-2:], m[-2:], 2.0, 1.0, surrogate.Rect()
+        )
+        for actual, reference in zip((spike, voltage, complementary), expected):
+            torch.testing.assert_close(actual[-2:], reference, rtol=0, atol=0)
+    del voltage, complementary
+    gx, gv, gm = torch.autograd.grad(spike[-1], (x, v, m), allow_unused=True)
+    assert gm is None
+    torch.testing.assert_close(gx[-2:], x.new_tensor([0.0, 1.0]), rtol=0, atol=0)
+    torch.testing.assert_close(gv[-2:], x.new_tensor([0.0, 0.5]), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("tau", [1.03, 1.1, 3.7])
+def test_clif_scalar_division_matches_torch_at_threshold(tau, monkeypatch):
+    from spikingjelly._ops.clif import _selection, reference as clif_reference
+
+    monkeypatch.setattr(_selection, "_requested", "triton")
+    v = torch.tensor([0.0, 1.0, 7.0], device="cuda", requires_grad=True)
+    x = (1.0 - (v.detach() - v.detach() / tau)).requires_grad_()
+    m = torch.zeros_like(v, requires_grad=True)
+    inputs = (x, v, m)
+    refs = [t.detach().clone().requires_grad_() for t in inputs]
+    actual = functional.clif_step(*inputs, tau, 1.0, surrogate.Rect())
+    expected = clif_reference.step(*refs, tau, 1.0, surrogate.Rect())
+    torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+    for a, r in zip(actual[1:], expected[1:]):
+        torch.testing.assert_close(a, r, rtol=1e-6, atol=1e-6)
+    ga = torch.autograd.grad(actual[0].sum() * 1000, inputs, allow_unused=True)
+    gr = torch.autograd.grad(expected[0].sum() * 1000, refs, allow_unused=True)
+    assert ga[2] is gr[2] is None
+    for a, r in zip(ga[:2], gr[:2]):
+        torch.testing.assert_close(a, r, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_sigmoid_surrogate_preserves_symmetric_tail_gradients(dtype):
+    """Representable surrogate derivatives survive positive sigmoid saturation."""
+    x = torch.tensor(
+        [-5.0, -3.0, -2.0, 0.0, 2.0, 3.0, 5.0], dtype=dtype, requires_grad=True
+    )
+    upstream = torch.tensor([1.0, -2.0, 3.0, 1.0, 3.0, -2.0, 1.0], dtype=dtype)
+    surrogate.Sigmoid()(x).backward(upstream)
+    z = 4 * x.detach().double()
+    exp_z = torch.exp(-z)
+    expected = (upstream.double() * 4 * exp_z / (1 + exp_z).square()).to(dtype)
+    torch.testing.assert_close(
+        x.grad,
+        expected,
+        rtol=0.01 if dtype == torch.bfloat16 else 0.002,
+        atol=torch.finfo(dtype).tiny * 0.01,
+    )
+    torch.testing.assert_close(x.grad, x.grad.flip(0), rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("dtype, weight", [(torch.bfloat16, 3.0), (torch.float16, 4.0)])
+def test_sigmoid_surrogate_autocast_ifnode_weight_gradient(dtype, weight):
+    """Autocast IF training propagates the nonzero gradient to FP32 weights."""
+    net = torch.nn.Sequential(
+        torch.nn.Linear(1, 1, bias=False),
+        neuron.IFNode(surrogate_function=surrogate.Sigmoid(), detach_reset=True),
+    )
+    with torch.no_grad():
+        net[0].weight.fill_(weight)
+    with torch.autocast("cpu", dtype=dtype):
+        spike = net(torch.ones(1, 1))
+        loss = spike.float().square().sum()
+    loss.backward()
+    torch.testing.assert_close(spike, torch.ones_like(spike), rtol=0, atol=0)
+    z = torch.tensor(4 * (weight - 1), dtype=torch.float64)
+    expected = (8 * torch.exp(-z) / (1 + torch.exp(-z)).square()).float().reshape(1, 1)
+    torch.testing.assert_close(net[0].weight.grad, expected, rtol=0.01, atol=0)
+
+
+def test_sigmoid_surrogate_tail_double_backward():
+    """Differentiating the surrogate gradient still follows the sigmoid formula."""
+    x = torch.tensor(
+        [-3.0, -0.5, 0.0, 0.5, 3.0], dtype=torch.float64, requires_grad=True
+    )
+    actual = surrogate.Sigmoid()(x)
+    first = torch.autograd.grad(actual.sum(), x, create_graph=True)[0]
+    second = torch.autograd.grad(first.sum(), x, create_graph=True)[0]
+    third = torch.autograd.grad(second.sum(), x)[0]
+    s = (x.detach() * 4).sigmoid()
+    expected = 16 * s * (1 - s) * (1 - 2 * s)
+    torch.testing.assert_close(second, expected, rtol=1e-10, atol=1e-14)
+    expected_third = 64 * s * (1 - s) * (1 - 6 * s + 6 * s.square())
+    torch.testing.assert_close(third, expected_third, rtol=1e-10, atol=1e-14)

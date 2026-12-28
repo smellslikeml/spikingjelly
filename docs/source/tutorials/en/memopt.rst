@@ -5,9 +5,12 @@ Author: `Yifan Huang (AllenYolk) <https://github.com/AllenYolk>`_
 
 中文版： :doc:`../cn/memopt`
 
-Our new work `Towards Lossless Memory-efficient Training of Spiking Neural Networks via Gradient Checkpointing and Spike Compression <https://openreview.net/forum?id=nrBJ0Uvj7c>`_ was published at ICLR 2026. In this work, we propose an automatic memory optimization tool for deep SNN training based on gradient checkpointing and spike compression (source code available on `GitHub <https://github.com/AllenYolk/snn-gradient-checkpointing>`_). With only a few extra lines of code, users can significantly reduce training memory consumption for deep SNNs while keeping accuracy intact and speed slowdown acceptable.
-
-The toolkit is available in ``spikingjelly.activation_based.memopt`` with interfaces for manual checkpointing, automatic search, and distributed training.
+Use ``spikingjelly.activation_based.memopt`` to reduce the activations saved during
+SNN training. You can choose checkpoint boundaries manually or let
+``optimize_memory`` search for them. The method combines gradient checkpointing
+and spike compression, as described in the ICLR 2026 paper
+`Towards Lossless Memory-efficient Training of Spiking Neural Networks via Gradient Checkpointing and Spike Compression <https://openreview.net/forum?id=nrBJ0Uvj7c>`_
+(research implementation on `GitHub <https://github.com/AllenYolk/snn-gradient-checkpointing>`_).
 
 Method Overview
 ++++++++++++++++++++++++
@@ -15,24 +18,24 @@ Method Overview
 Memory Footprint Analysis
 -------------------------
 
-As shown in Fig. 1, the peak training memory cost of SNNs is far larger than that of ANNs with similar architectures. **Intermediate features** (light blue bars) account for more than 96% of SNN peak training memory; these features are cached during the forward pass so they can be reused in the backward pass when computing gradients. Therefore, reducing the memory footprint of intermediate features is the key to lowering SNN training memory.
+As shown in Fig. 1, the peak training memory cost of SNNs is far larger than that of ANNs with similar architectures. Intermediate features (light blue bars) account for more than 96% of SNN peak training memory for the models and configurations in Fig. 1; these features are cached during the forward pass so they can be reused in the backward pass when computing gradients. Reducing these saved features lowers training memory.
 
 .. figure:: ../../_static/tutorials/memopt/memory-bar.png
 	:width: 100%
 
 	Fig. 1. Memory breakdown at the peak memory moment when training various ANNs and SNNs on ImageNet [#huang2026gc]_.
 
-If we view a deep SNN as a stack of **"weight-norm-neuron" modules** (simply called **"layers"** below), the intermediate features can be divided into two parts:
+If we view a deep SNN as a stack of "weight-norm-neuron" modules (simply called "layers" below), the intermediate features can be divided into two parts:
 
-1. **Inputs**: usually binary spike tensors. There are exceptions, such as floating-point network inputs or possible non-binary integers in SEW ResNet [#fang2021sew]_.
-2. **Internal states**: intermediate results inside weights and normalization layers, as well as neuron internal states.
+1. Inputs: usually binary spike tensors. There are exceptions, such as floating-point network inputs or possible non-binary integers in SEW ResNet [#fang2021sew]_.
+2. Internal states: intermediate results inside weights and normalization layers, as well as neuron internal states.
 
 Gradient Checkpointing + Spike Compression
 ------------------------------------------
 
-To reduce the memory footprint of **internal states**, we can apply **gradient checkpointing (GC)** [#chen2016gc]_ to every layer. Concretely, during the forward pass of layer :math:`l`, we only cache its input :math:`\mathbf{S}^{l-1}` together with the necessary weights; all internal states are discarded immediately after they are computed. During the backward pass of layer :math:`l`, we recompute the layer's forward using :math:`\mathbf{S}^{l-1}` and the weights to reconstruct internal states before computing gradients. This ensures that at most one layer's internal states live in memory at any time, drastically lowering the peak memory. We call a layer processed this way, which only caches inputs, a **GC segment**. Compared with a normal layer, a GC segment requires an extra forward pass, so training becomes slower.
+To reduce the memory footprint of internal states, we can apply gradient checkpointing (GC) [#chen2016gc]_ to every layer. Concretely, during the forward pass of layer :math:`l`, we only cache its input :math:`\mathbf{S}^{l-1}` together with the necessary weights; all internal states are discarded immediately after they are computed. During the backward pass of layer :math:`l`, we recompute the layer's forward using :math:`\mathbf{S}^{l-1}` and the weights to reconstruct internal states before computing gradients. Recomputation reduces saved intermediates; peak memory also includes inputs, parameters, gradients, and the active recomputation. We call a layer processed this way, which only caches inputs, a GC segment. Compared with a normal layer, a GC segment requires an extra forward pass, so training becomes slower.
 
-Even with layer-wise gradient checkpointing, every layer's **input** still needs to be cached. Most deep SNN layers take binary spike tensors as their inputs, yet frameworks like spikingjelly store binary tensors using floating-point dtypes (``float32``, ``float16``, ...). This guarantees computational compatibility but wastes memory. To fix this, we perform **lossless spike compression** before caching each layer input: the binary floating-point tensor :math:`\mathbf{S}^{l-1}` is compressed into a compact representation :math:`\tilde{\mathbf{S}}^{l-1}` before caching; during recomputation, we decompress :math:`\tilde{\mathbf{S}}^{l-1}` to losslessly recover :math:`\mathbf{S}^{l-1}`. Experiments show that bit-based compressors (one bit per 0/1 value) offer the best balance between speed and compression ratio, so they serve as the default spike compressor.
+Even with layer-wise gradient checkpointing, every layer's input still needs to be cached. Most deep SNN layers take binary spike tensors as their inputs, yet frameworks like spikingjelly store binary tensors using floating-point dtypes (``float32``, ``float16``, ...). This guarantees computational compatibility but wastes memory. To fix this, we perform lossless spike compression before caching each layer input: the binary floating-point tensor :math:`\mathbf{S}^{l-1}` is compressed into a compact representation :math:`\tilde{\mathbf{S}}^{l-1}` before caching; during recomputation, we decompress :math:`\tilde{\mathbf{S}}^{l-1}` to losslessly recover :math:`\mathbf{S}^{l-1}`. Experiments show that bit-based compressors (one bit per 0/1 value) offer the best balance between speed and compression ratio, so the automatic preset uses bit compression for binary inputs. Manual checkpoints leave compression disabled unless you supply a compressor.
 
 Fig. 2(b) illustrates the forward/backward workflow after applying gradient checkpointing plus spike compression. Refer to Algorithm 1 in the original paper for more details [#huang2026gc]_.
 
@@ -44,11 +47,11 @@ Fig. 2(b) illustrates the forward/backward workflow after applying gradient chec
 Adaptive Adjustment of Checkpoint Structures
 ---------------------------------------------------------------
 
-After applying per-layer gradient checkpointing and spike compression, the memory evolution within one training iteration looks like the orange curve in Fig. 3. Although the peak is already far lower than vanilla BPTT (blue curve), the global peak is still much higher than the temporary memory usage in other layers. To address this, we design a series of checkpoint splitting strategies. These strategies shrink the size of critical GC segments at the cost of caching more inputs. Additionally, we selectively revert some GC segments back to normal layers to slightly increase temporary memory but speed up training without raising the peak memory. The procedure is:
+After applying per-layer gradient checkpointing and spike compression, the memory evolution within one training iteration looks like the orange curve in Fig. 3. Although the peak is already far lower than vanilla BPTT (blue curve), the global peak is still much higher than the temporary memory usage in other layers. Splitting critical GC segments reduces their size at the cost of caching more inputs. Reverting selected GC segments to normal layers increases temporary memory but speeds up training without raising peak memory. The procedure is:
 
-1. **Spatial splitting**: Locate the GC segment corresponding to peak memory and split it spatially into two smaller segments. Repeat this until peak memory can no longer be reduced. See Fig. 2(c).
-2. **Temporal splitting**: Locate the peak memory segment and split it along the time dimension into :math:`k` smaller segments. Repeat until no further memory reduction. See Fig. 2(d).
-3. **Greedy restoration**: Measure the forward time of every GC segment and sort them in descending order. Try reverting each segment back to a normal layer. If peak memory does not increase after a restoration, keep it; otherwise undo the change.
+1. Spatial splitting: Locate the GC segment corresponding to peak memory and split it spatially into two smaller segments. Repeat this until peak memory can no longer be reduced. See Fig. 2(c).
+2. Temporal splitting: Locate the peak memory segment and split it along the time dimension into :math:`k` smaller segments. Repeat until no further memory reduction. See Fig. 2(d).
+3. Greedy restoration: Measure the forward time of every GC segment and sort them in descending order. Try reverting each segment back to a normal layer. If peak memory does not increase after a restoration, keep it; otherwise undo the change.
 
 See Algorithm 2 in the original paper for more details [#huang2026gc]_.
 
@@ -59,7 +62,7 @@ See Algorithm 2 in the original paper for more details [#huang2026gc]_.
 
 .. note::
 
-    Spatial splitting is always tried before temporal splitting. That is, **temporal splitting is only a supplementary strategy**. That's because temporal splitting is not compatible with temporal parallelism, and it prevents kernel fusion across time steps (a kernel that originally fused :math:`T` steps must turn into :math:`k` kernels that each handles :math:`T/k` steps), which slows things down.
+    The search tries spatial splitting before temporal splitting because temporal splitting is not compatible with temporal parallelism, and it prevents kernel fusion across time steps (a kernel that originally fused :math:`T` steps must turn into :math:`k` kernels that each handles :math:`T/k` steps), which slows things down.
 
 Usage Guide
 ++++++++++++++++++++++++
@@ -85,22 +88,33 @@ function or any other callable:
 
 .. code-block:: python
 
+    import torch
     from spikingjelly.activation_based import memopt
 
+    block = torch.nn.Linear(8, 4)
+    x = torch.randn(2, 8, requires_grad=True)
     y = memopt.checkpoint(block, x)
+    y.sum().backward()
+    print(y.shape)  # torch.Size([2, 4])
 
-When the recomputation region matches a module boundary, use
+For modules with neuron state or mutable buffers such as BatchNorm statistics,
+use
 :func:`checkpoint_module
 <spikingjelly.activation_based.memopt.checkpoint_module>`:
 
 .. code-block:: python
 
-    model.blocks[2] = memopt.checkpoint_module(model.blocks[2])
+    import torch
+    from spikingjelly.activation_based import memopt
+
+    block = memopt.checkpoint_module(torch.nn.Linear(8, 4))
+    x = torch.randn(2, 8, requires_grad=True)
+    block(x).sum().backward()
 
 ``checkpoint_module`` preserves parameter objects, parameter names, and
 ``state_dict`` keys, so the same weights work before and after wrapping. It also
 passes neuron state explicitly. Buffers such as BatchNorm running statistics are
-updated once per training iteration, not again during backward recomputation.
+updated once per forward call; backward recomputation does not update them again.
 
 Compress Checkpoint Inputs
 --------------------------
@@ -110,10 +124,15 @@ spike tensor, it can be compressed at the same time:
 
 .. code-block:: python
 
-    model.spike_block = memopt.checkpoint_module(
-        model.spike_block,
+    import torch
+    from spikingjelly.activation_based import memopt
+
+    block = memopt.checkpoint_module(
+        torch.nn.Linear(8, 4),
         compressor=memopt.BitSpikeCompressor(),
     )
+    spikes = torch.randint(0, 2, (2, 8)).float().requires_grad_()
+    block(spikes).sum().backward()
 
 The built-in compressors cover the common storage formats:
 
@@ -132,6 +151,8 @@ Custom compressors must inherit ``SpikeCompressor`` and implement ``compress`` a
 range:
 
 .. code-block:: python
+
+    from spikingjelly.activation_based import memopt
 
     class Int16SpikeCompressor(memopt.SpikeCompressor):
         def compress(self, tensor):
@@ -152,12 +173,20 @@ Split Work Along Time
 
 .. code-block:: python
 
-    model.neuron = memopt.checkpoint_module(
-        model.neuron,
+    import torch
+    from spikingjelly.activation_based import functional, memopt, neuron
+
+    node = memopt.checkpoint_module(
+        neuron.IFNode(step_mode="m"),
         chunks=2,
         chunked_args=(0,),
         time_dim=0,
     )
+    x = torch.rand(4, 2, 8, requires_grad=True)
+    y = node(x)
+    y.sum().backward()
+    print(y.shape)  # torch.Size([4, 2, 8])
+    functional.reset_net(node)
 
 Temporal chunking changes execution order. Use it only when processing chunks in
 sequence preserves the module's behavior. Standard multi-step neurons carry state
@@ -172,21 +201,31 @@ Use the Automatic Preset
 ------------------------
 
 :func:`optimize_memory <spikingjelly.activation_based.memopt.optimize_memory>`
-modifies the model in place and returns the same object. This example assumes the
-model defines ``ResidualBlock``:
+modifies the model in place and returns the same object. On a CUDA device,
+try it with two residual blocks:
 
 .. code-block:: python
 
     import torch
-    from spikingjelly.activation_based import memopt, neuron
+    from spikingjelly.activation_based import layer, memopt, neuron
+
+    class ResidualBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = layer.Linear(128, 128, step_mode="m")
+            self.neuron = neuron.IFNode(step_mode="m")
+
+        def forward(self, x):
+            return x + self.neuron(self.conv(x))
 
     def split_residual(module):
         if isinstance(module, ResidualBlock):
             return module.conv, module.neuron
         return ()
 
-    sample = torch.zeros(4, 8, 128, device="cuda")
-    model.cuda()
+    # Probe with representative non-binary inputs; all-zero inputs would enable spike compression.
+    sample = torch.rand(4, 8, 128, device="cuda")
+    model = torch.nn.Sequential(ResidualBlock(), ResidualBlock()).cuda()
     memopt.optimize_memory(
         model,
         targets=ResidualBlock,
@@ -219,20 +258,19 @@ tensor. The search only sees this run, so use a representative sample.
 
 ``checkpoint_budget`` controls how many level-1 candidates are selected.
 ``"speed"``, ``"balanced"``, and ``"memory"`` select 50%, 75%, and 100%
-respectively. Candidates are ordered by input size, with model order breaking
-ties.
+respectively, rounding the selected count up. Candidates are ordered by input
+size, with model order breaking ties.
 
-When ``compress`` is enabled, the preset uses bit compression only if every rank
+When ``compress`` is enabled, which is the default, the preset uses bit compression only if every rank
 in the relevant process group observes a strictly binary input. ``split_fn`` must
 return at least two non-overlapping registered descendants, or an empty tuple when
-it does not apply. ``can_chunk`` should accept only modules that are genuinely
-safe to split along time.
+it does not apply. ``can_chunk`` should accept only modules that are safe to split along time.
 
 Levels 2-4 run forward and backward repeatedly. They are intended as a one-time
 search before training and require both the model and sample on CUDA. After each
 trial, memopt restores random-number state, buffers, neuron state, and existing
-gradients. A change is reverted after an OOM or when it fails to reduce peak
-memory.
+gradients. An OOM reverts the trial. Splits must reduce peak memory; removing a
+checkpoint may keep the peak unchanged.
 
 Distributed Training
 --------------------
@@ -253,26 +291,79 @@ Evaluation, prediction, generation, and model export omit training-time
 checkpoint wrappers. Because ``checkpoint_module`` preserves ``state_dict``
 keys, inference does not need a weight conversion step.
 
-Neuron Backends and ``torch.compile``
--------------------------------------
+Neuron Execution and ``torch.compile``
+---------------------------------------
 
-Memopt does not replace the neuron backend. Torch, CuPy, and Triton neurons can
-run inside a checkpoint when their functional forward path supports the selected
-backend. A custom backend that does not support this path will not become
-compatible just by adding memopt. Before a full training run, test forward and
-backward with the actual model, dtype, backend, and distributed topology.
+Memopt does not change neuron execution. It works with device-based neuron
+selection; validate training and backward with the actual model, dtype, and
+distributed topology.
 
 ``memopt.checkpoint`` uses PyTorch's non-reentrant checkpoint.
 The uncompressed, Boolean-compressed, and bit-compressed paths support
 ``torch.compile(..., fullgraph=True)``. Sparse payload size depends on the input
 and may require dynamic shapes during compilation.
 
+Binary and fused projections
+----------------------------
+
+Use memopt to reduce memory during ordinary Linear/Conv training. For binary
+inputs or fused neuron projections, choose one of these functional interfaces:
+
+* ``if_linear``/``lif_linear`` fuse neuron and Linear on CUDA FP32, returning
+  projection output and final voltage. Input, initial state, weight and bias
+  support first gradients; backward rematerializes spikes.
+* ``packed_spike_linear`` consumes row-packed binary input with CUDA
+  FP32/FP16/BF16 weights. Only weight and bias are differentiable.
+* ``sparse_linear(strategy="sparse")`` consumes unpacked 2D binary CUDA input
+  with FP32/FP16/BF16 support and input/weight/bias gradients. ``strategy``
+  chooses the projection algorithm.
+
+Built extensions use native CUDA; otherwise Torch reference equations run.
+Native fused forward avoids materializing intermediate spikes, while the
+reference path may still allocate them. The seven built-in surrogates support
+fused fullgraph training; custom surrogates support eager only. CUDA example:
+
+.. code-block:: python
+
+    import torch
+    import torch.nn.functional as F
+    from spikingjelly.activation_based import functional, surrogate
+
+    device = torch.device("cuda:0")
+    x = torch.rand(2, 2, 8, device=device, requires_grad=True)  # [T, M, K]
+    v0 = torch.zeros(2, 8, device=device, requires_grad=True)
+    weight_t = torch.nn.Parameter(torch.randn(8, 4, device=device))  # [K, N]
+    for project in (functional.if_linear, functional.lif_linear):
+        y, v_final = project(x, v0, weight_t, surrogate_function=surrogate.ATan())
+        gradients = torch.autograd.grad(y.sum() + v_final.sum(), (x, v0, weight_t))
+        assert y.shape == (2, 2, 4) and all(torch.isfinite(g).all() for g in gradients)
+    # Keep v_final for a continuous segment; reset explicitly for independent batches.
+
+    binary = torch.randint(0, 2, (2, 9), device=device).float().requires_grad_()
+    weight = torch.nn.Parameter(torch.randn(4, 9, device=device))  # [N, K]
+    packed = functional.bit_pack_spike_dense(binary.detach())
+    assert packed.shape == (2, 2)  # Each row pads independently to ceil(9/8) bytes.
+    packed_y = functional.packed_spike_linear(packed, weight)
+    sparse_y = functional.sparse_linear(binary, weight, strategy="sparse")
+    torch.testing.assert_close(packed_y, F.linear(binary.detach(), weight))
+    torch.testing.assert_close(sparse_y, F.linear(binary, weight))
+    torch.autograd.grad(packed_y.sum(), weight)  # No gradient to the packed input.
+    torch.autograd.grad(sparse_y.sum(), (binary, weight))
+
+Fused ``weight_t`` is ``[K, N]``; packed/sparse ``weight`` is ``[N, K]``.
+Caching transposed weights in training requires respecting parameter updates and
+autograd; do not retain an expired graph. Flat ``bit_spike_compress`` uses one
+least-significant-bit-first stream, whereas ``bit_pack_spike_dense`` pads each row.
+They are not interchangeable, especially when row width is not divisible by 8.
+memopt compressors independently manage saved tensors. See
+:doc:`/APIs/spikingjelly.activation_based.functional.spike` for full constraints.
+
 Measured Performance
 --------------------
 
-These results were measured on 2026-08-29 with the ``memopt`` implementation in
-SpikingJelly 2.0.0rc1, not with data from the paper repository. Every
-configuration started in a new process and ran three times. Tables report the
+Reference results (2026-08-29, SpikingJelly 2.0.0rc1, RTX 4090):
+
+Every configuration started in a new process and ran three times. Tables report the
 median and the minimum-to-maximum range in parentheses.
 Memory comes from ``torch.cuda.max_memory_allocated``, not reserved memory. The
 single- and two-GPU measurements use different Vast.ai on-demand instances, so
@@ -376,25 +467,22 @@ allocated memory per GPU by 42.3% and reduced total throughput by 18.9%. These
 changes belong to this workload. Rerun the benchmark with the real model,
 inputs, and topology before a full training job.
 
-Migrate from the Previous API
+Choose an interface
 -----------------------------
 
 .. list-table::
     :header-rows: 1
 
-    * - Previous API
-      - Replacement
-    * - ``input_compressed_gc``
+    * - Task
+      - API
+    * - Recompute a callable, optionally compressing its input
       - ``checkpoint(..., compressor=...)``
-    * - ``GCContainer`` / ``TCGCContainer``
+    * - Recompute a module, optionally in temporal chunks
       - ``checkpoint_module``
-    * - ``memory_optimization``
+    * - Search for checkpoint boundaries
       - ``optimize_memory``
-    * - Module-side ``__spatial_split__``
+    * - Define spatial splits for the search
       - Pass ``split_fn`` to ``optimize_memory``
-
-The previous mutable compressor base class, summary/profile objects, and
-compatibility aliases are no longer available.
 
 
 .. [#huang2026gc] Huang, Y., Fang, W., Hao, Z., Ma, Z., & Tian Y. (2026). Towards Lossless Memory-efficient Training of Spiking Neural Networks via Gradient Checkpointing and Spike Compression. The Fourteenth International Conference on Learning Representations.

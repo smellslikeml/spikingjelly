@@ -2,7 +2,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from spikingjelly.activation_based import base, functional, neuron, surrogate
+from spikingjelly.activation_based import (
+    base,
+    functional,
+    layer,
+    memopt,
+    neuron,
+    surrogate,
+)
 from spikingjelly.activation_based.ann2snn.operators import (
     TDGELU,
     SNNElementWiseProduct,
@@ -119,7 +126,6 @@ def test_td_modules_support_step_mode_switching():
     ]
 
     for module in modules:
-        assert isinstance(module, TDModule)
         assert isinstance(module, base.StepModule)
         assert module.step_mode == "m"
 
@@ -140,8 +146,45 @@ def test_td_module_uses_default_functional_multistep_forward():
     module = DummyTDModule()
     x_seq = torch.randn(2, 3)
 
+    assert tuple(dict(module.named_memories())) == ("x_cum", "y_cum")
     torch.testing.assert_close(module(x_seq), x_seq)
     torch.testing.assert_close(module.x_cum, x_seq.sum(0))
+
+
+@pytest.mark.parametrize("step_mode", ["s", "m"])
+def test_custom_td_module_registers_inputs_in_argument_order(step_mode):
+    class Product(TDModule):
+        input_memory_names = ("a_cum", "b_cum")
+
+        def ann_forward(self, a, b):
+            return a * b
+
+    op = Product(step_mode)
+    assert tuple(dict(op.named_memories())) == ("a_cum", "b_cum", "y_cum")
+    a = torch.tensor([2.0, 3.0], requires_grad=True)
+    b = torch.tensor([5.0, 7.0], requires_grad=True)
+    if step_mode == "s":
+        y = torch.stack([op(a_t, b_t) for a_t, b_t in zip(a, b)])
+    else:
+        y = op(a, b)
+    torch.testing.assert_close(y, torch.tensor([10.0, 50.0]))
+    torch.testing.assert_close(
+        (op.a_cum, op.b_cum, op.y_cum), (a.sum(), b.sum(), y.sum())
+    )
+    y.sum().backward()
+    torch.testing.assert_close(a.grad, b.sum().expand_as(a))
+    torch.testing.assert_close(b.grad, a.sum().expand_as(b))
+    op.reset()
+    assert base.extract_memories(op) == [None, None, None]
+
+
+@pytest.mark.parametrize("names", ["ab", (), ("a.b", "c")])
+def test_td_module_rejects_invalid_input_memory_names(names):
+    class InvalidTD(TDModule):
+        input_memory_names = names
+
+    with pytest.raises(ValueError, match="input_memory_names"):
+        InvalidTD()
 
 
 def test_td_multistep_state_owns_only_final_step_storage():
@@ -166,6 +209,117 @@ def test_td_multistep_state_owns_only_final_step_storage():
         assert_compact(product.y_cum)
 
 
+@pytest.mark.parametrize(
+    "factory, input_names",
+    [
+        (SNNMatrixOperator, ("a_cum", "b_cum")),
+        (SNNElementWiseProduct, ("a_cum", "b_cum")),
+        (TDScaledDotProductAttention, ("q_cum", "k_cum", "v_cum")),
+        (lambda: TDMultiheadAttention(4, 2), ("q_cum", "k_cum", "v_cum")),
+    ],
+)
+def test_td_multi_input_state_roundtrip(factory, input_names):
+    op = factory()
+    op.step_mode = "s"
+    core = op.attention if isinstance(op, TDMultiheadAttention) else op
+    assert tuple(dict(core.named_memories())) == (*input_names, "y_cum")
+    initial = tuple(base.extract_memories(op))
+    assert core.x_cum is None and all(state is None for state in initial)
+    inputs = tuple(torch.randn(2, 4, 4, requires_grad=True) for _ in input_names)
+    forward = op.functional_forward
+    expected, states = forward(inputs, initial)
+    assert tuple(base.extract_memories(op)) == initial
+    assert all(isinstance(state, torch.Tensor) for state in states)
+
+    output = op(*inputs)
+    torch.testing.assert_close(
+        output if isinstance(output, tuple) else (output,), expected
+    )
+    torch.testing.assert_close(tuple(base.extract_memories(op)), states)
+    assert isinstance(core.x_cum, tuple)
+    for name, state in zip(input_names, core.x_cum, strict=True):
+        assert getattr(core, name) is state
+    if isinstance(op, TDMultiheadAttention):
+        assert tuple(op.memories()) == ()
+        names = tuple(dict(base.named_memories(op)))
+        assert names[:4] == tuple(
+            f"attention.{name}" for name in (*input_names, "y_cum")
+        )
+        assert names[4:] == tuple(
+            f"{projection}.{state}"
+            for projection in ("q_proj", "k_proj", "v_proj", "out_proj")
+            for state in ("x_cum", "y_cum")
+        )
+        projected = tuple(
+            projection.y_cum.view(2, 4, 2, 2).transpose(1, 2)
+            for projection in (op.q_proj, op.k_proj, op.v_proj)
+        )
+        torch.testing.assert_close(core.x_cum, projected)
+    else:
+        torch.testing.assert_close(core.x_cum, inputs)
+
+    functional.detach_net(op)
+    assert all(not state.requires_grad for state in base.memories(op))
+    assert all(tensor.requires_grad for tensor in inputs)
+    functional.reset_net(op)
+    assert core.x_cum is None and tuple(base.extract_memories(op)) == initial
+
+    base.load_memories(op, list(states))
+    op.step_mode = "m"
+    next_inputs = tuple(torch.randn(2, *x.shape) for x in inputs)
+    expected, updated = forward(next_inputs, states)
+    output = op(*next_inputs)
+    torch.testing.assert_close(
+        output if isinstance(output, tuple) else (output,), expected
+    )
+    torch.testing.assert_close(tuple(base.extract_memories(op)), updated)
+
+
+def test_td_rejects_old_nested_explicit_state_instead_of_restarting():
+    op = SNNElementWiseProduct(step_mode="s")
+    a, b = torch.randn(2, 3)
+    with pytest.raises(ValueError, match="expected 3 states"):
+        op.functional_forward((a, b), ((a, b), a * b))
+
+
+@pytest.mark.parametrize("step_mode", ["s", "m"])
+def test_td_mha_rejects_old_state_before_updating_projections(step_mode):
+    op = TDMultiheadAttention(4, 2, step_mode=step_mode)
+    x = torch.randn(2, 3, 4) if step_mode == "s" else torch.randn(2, 2, 3, 4)
+    with pytest.raises(ValueError, match="expected 12 states"):
+        op.functional_forward((x, x, x), (None,) * 4)
+    assert all(value is None for value in base.memories(op))
+
+
+@pytest.mark.parametrize(
+    "index, invalid",
+    [
+        (0, "bad"),
+        (4, [torch.zeros(1)]),
+        (10, base.TensorQueue()),
+        (0, 1),
+        (5, 0.0),
+        (11, False),
+    ],
+)
+def test_td_mha_rejects_malformed_child_state(index, invalid):
+    op = TDMultiheadAttention(8, 2)
+    x = torch.randn(2, 2, 3, 8)
+    op(x, x, x)
+    live = list(base.memories(op))
+    states = live.copy()
+    states[index] = invalid
+    with pytest.raises(TypeError):
+        op.functional_forward((x, x, x), tuple(states))
+    assert all(a is b for a, b in zip(live, base.memories(op)))
+
+
+def test_td_linear_rejects_scalar_in_place_of_accumulator():
+    op = TDLinear(4, 4, step_mode="s")
+    with pytest.raises(TypeError, match="Tensor"):
+        op.functional_forward((torch.rand(3, 4),), (0.0, None))
+
+
 def test_td_multistep_compact_state_preserves_chunked_gradients():
     full = TDLinear(3, 5)
     chunked = TDLinear(3, 5)
@@ -179,9 +333,6 @@ def test_td_multistep_compact_state_preserves_chunked_gradients():
     y_chunked = torch.cat((chunked(x_chunked[:3]), chunked(x_chunked[3:])))
     y_chunked.square().sum().backward()
 
-    # The chunked run accumulates the same values in a different order, so the
-    # difference is float32 rounding noise; the previous atol=1e-6/1e-5 bounds
-    # sat right at the observed noise and made this test flaky on random input.
     torch.testing.assert_close(y_chunked, y_full)
     torch.testing.assert_close(x_chunked.grad, x_full.grad)
     torch.testing.assert_close(chunked.weight.grad, full.weight.grad)
@@ -1074,13 +1225,23 @@ class TestTDScaledDotProductAttention:
             ),
         ],
     )
-    def test_supports_attention_mask(self, attn_mask):
+    @pytest.mark.parametrize(
+        "step_mode, positional", [("m", False), ("s", False), ("s", True)]
+    )
+    def test_supports_attention_mask(self, attn_mask, step_mode, positional):
         q_seq = torch.randn(5, 2, 3, 4)
         k_seq = torch.randn(5, 2, 4, 4)
         v_seq = torch.randn(5, 2, 4, 6)
-        op = TDScaledDotProductAttention()
+        op = TDScaledDotProductAttention(step_mode=step_mode)
 
-        y_seq = op(q_seq, k_seq, v_seq, attn_mask=attn_mask)
+        if step_mode == "m":
+            y_seq = op(q_seq, k_seq, v_seq, attn_mask=attn_mask)
+        else:
+            steps = zip(q_seq, k_seq, v_seq, strict=True)
+            if positional:
+                y_seq = torch.stack([op(*step, attn_mask) for step in steps])
+            else:
+                y_seq = torch.stack([op(*step, attn_mask=attn_mask) for step in steps])
         expected = F.scaled_dot_product_attention(
             q_seq.cumsum(dim=0),
             k_seq.cumsum(dim=0),
@@ -1092,6 +1253,29 @@ class TestTDScaledDotProductAttention:
         assert torch.allclose(
             y_seq.cumsum(dim=0),
             expected,
+            atol=self.sdpa_cumulative_atol,
+            rtol=self.sdpa_cumulative_rtol,
+        )
+
+    @pytest.mark.parametrize("step_mode", ["s", "m"])
+    def test_input_shape_change_restarts_output_accumulation(self, step_mode):
+        # Only the key/value length changes: the query and output keep their shape,
+        # so the previous output accumulator must not be reused after the restart.
+        q = torch.randn(2, 4, 8)
+        k0, v0 = torch.randn(2, 6, 8), torch.randn(2, 6, 8)
+        k1, v1 = torch.randn(2, 3, 8), torch.randn(2, 3, 8)
+        op = TDScaledDotProductAttention(step_mode=step_mode)
+
+        if step_mode == "s":
+            op(q, k0, v0)
+            y = op(q, k1, v1)
+        else:
+            op(q[None], k0[None], v0[None])
+            y = op(q[None], k1[None], v1[None])[0]
+
+        torch.testing.assert_close(
+            y,
+            F.scaled_dot_product_attention(q, k1, v1),
             atol=self.sdpa_cumulative_atol,
             rtol=self.sdpa_cumulative_rtol,
         )
@@ -1211,16 +1395,23 @@ class TestTDScaledDotProductAttention:
                 torch.randn(4, 2, 6, 7),
             )
 
-    def test_rejects_mask_with_causal_attention(self):
-        op = TDScaledDotProductAttention(is_causal=True)
+    @pytest.mark.parametrize(
+        "step_mode, positional", [("m", False), ("s", False), ("s", True)]
+    )
+    def test_rejects_mask_with_causal_attention(self, step_mode, positional):
+        op = TDScaledDotProductAttention(is_causal=True, step_mode=step_mode)
+        shape = (4, 2, 3) if step_mode == "m" else (2, 3)
+        q, k, v = (torch.randn(*shape, d) for d in (4, 4, 6))
+        mask = torch.ones(3, 3, dtype=torch.bool)
+        op(q, k, v)
+        before = tuple(t.clone() for t in op.memories())
 
         with pytest.raises(ValueError, match="attn_mask"):
-            op(
-                torch.randn(4, 2, 3, 4),
-                torch.randn(4, 2, 3, 4),
-                torch.randn(4, 2, 3, 6),
-                attn_mask=torch.ones(3, 3, dtype=torch.bool),
-            )
+            if positional:
+                op(q, k, v, mask)
+            else:
+                op(q, k, v, attn_mask=mask)
+        torch.testing.assert_close(tuple(op.memories()), before, rtol=0, atol=0)
 
     def test_invalid_attention_shape_raises_from_pytorch(self):
         op = TDScaledDotProductAttention()
@@ -1267,58 +1458,126 @@ class TestTDMultiheadAttention:
         op = TDMultiheadAttention(embed_dim=8, num_heads=2)
 
         y_seq, _ = op(x.unsqueeze(0), x.unsqueeze(0), x.unsqueeze(0))
-        op.reset()
+        functional.reset_net(op)
         functional.set_step_mode(op, "s")
         y, _ = op(x, x, x)
 
         assert torch.allclose(y_seq[0], y, atol=1e-5, rtol=1e-5)
 
-    def test_direct_step_entrypoints_force_projection_step_modes(self):
-        x = torch.randn(2, 4, 8)
-        op = TDMultiheadAttention(embed_dim=8, num_heads=2)
+    def test_chunked_explicit_attention_preserves_mha_hook_and_gradients(self):
+        torch.manual_seed(42)
+        op = TDMultiheadAttention(8, 2)
+        x = torch.randn(5, 2, 3, 8, requires_grad=True)
+        mask = torch.tensor([[False, False, True]]).expand(3, 3)
+        run = base.to_functional_forward(op)
+        initial = tuple(base.extract_memories(op))
+        handle = op.register_forward_hook(lambda m, args, out: (out[0] * 2, out[1]))
+        parts = []
+        state = initial
+        for chunk in (x[:2], x[2:]):
+            (y, weights), state = run((chunk, chunk, chunk), state, attn_mask=mask)
+            assert weights is None
+            parts.append(y)
+        assert tuple(base.extract_memories(op)) == initial
+        actual = torch.cat(parts)
+        handle.remove()
+        expected, _ = op(x, x, x, attn_mask=mask)
+        expected = expected * 2
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(state, tuple(base.extract_memories(op)))
+        parameters = (x, *op.parameters())
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.square().sum(), parameters),
+            torch.autograd.grad(expected.square().sum(), parameters),
+            rtol=1e-4,
+            atol=1e-5,
+        )
 
-        y, _ = op.single_step_forward(x, x, x)
-        expected = _ann_mha_reference(op, x, x, x)
-
-        assert torch.allclose(y, expected, atol=1e-5, rtol=1e-5)
-        assert op.step_mode == "m"
-        assert op.q_proj.step_mode == "m"
-        assert op.k_proj.step_mode == "m"
-        assert op.v_proj.step_mode == "m"
-        assert op.out_proj.step_mode == "m"
-
-        op.reset()
-        functional.set_step_mode(op, "s")
-        x_seq = x.unsqueeze(0)
-        y_seq, _ = op.multi_step_forward(x_seq, x_seq, x_seq)
-        expected_seq = _mha_cumulative_reference(op, x_seq, x_seq, x_seq)
-
-        assert torch.allclose(y_seq, expected_seq, atol=1e-5, rtol=1e-5)
-        assert op.step_mode == "s"
-        assert op.q_proj.step_mode == "s"
-        assert op.k_proj.step_mode == "s"
-        assert op.v_proj.step_mode == "s"
-        assert op.out_proj.step_mode == "s"
-
-    def test_parent_step_mode_propagates_to_projection_modules(self):
-        x = torch.randn(2, 4, 8)
-        op = TDMultiheadAttention(embed_dim=8, num_heads=2)
-
+    def test_mha_direct_steps_ignore_child_modes_and_commit_only_on_success(self):
+        op = TDMultiheadAttention(8, 2)
+        x = torch.randn(2, 3, 8, requires_grad=True)
+        initial = tuple(base.extract_memories(op))
+        expected, state = op.single_step_functional_forward((x, x, x), initial)
+        assert tuple(base.extract_memories(op)) == initial
+        torch.testing.assert_close(op.single_step_forward(x, x, x), expected)
+        torch.testing.assert_close(tuple(base.extract_memories(op)), state)
         op.step_mode = "s"
-        assert op.q_proj.step_mode == "s"
-        assert op.k_proj.step_mode == "s"
-        assert op.v_proj.step_mode == "s"
-        assert op.out_proj.step_mode == "s"
-        y, _ = op(x, x, x)
-        expected = _ann_mha_reference(op, x, x, x)
+        xs = x.unsqueeze(0)
+        y, weights = op.multi_step_forward(xs, xs, xs)
+        assert y.shape == xs.shape and weights is None
+        live = tuple(base.extract_memories(op))
+        with pytest.raises(RuntimeError):
+            op(x, x, x, attn_mask=x.new_zeros(7, 9))
+        assert all(a is b for a, b in zip(live, base.memories(op)))
+        (z, _), replay = op.functional_forward((x, x, x), initial)
+        torch.testing.assert_close(z, expected[0])
+        torch.testing.assert_close(replay, state)
+        assert all(a is b for a, b in zip(live, base.memories(op)))
 
-        assert torch.allclose(y, expected, atol=1e-5, rtol=1e-5)
+    def test_mha_owns_step_mode_across_mode_changes(self):
+        torch.manual_seed(7)
+        op = TDMultiheadAttention(8, 2)
+        x = torch.randn(4, 2, 3, 8)
+        expected = _mha_cumulative_reference(op, x, x, x)
+        op.q_proj.step_mode = "s"
+        op.attention.step_mode = "s"
+        assert op.step_mode == "m"
+        head, _ = op(x[:2], x[:2], x[:2])
+        assert op.q_proj.x_cum.shape == x[0].shape
 
-        functional.set_step_mode(op, "m")
-        assert op.q_proj.step_mode == "m"
+        functional.set_step_mode(op, "s")
         assert op.k_proj.step_mode == "m"
-        assert op.v_proj.step_mode == "m"
-        assert op.out_proj.step_mode == "m"
+        third, _ = op(x[2], x[2], x[2])
+        op.step_mode = "m"
+        last, _ = op(x[3:], x[3:], x[3:])
+        actual = torch.cat((head, third.unsqueeze(0), last))
+        torch.testing.assert_close(actual.cumsum(0), expected, rtol=1e-5, atol=1e-5)
+        functional.reset_net(op)
+        assert base.extract_memories(op) == [None] * 12
+
+    def test_recurrent_container_only_schedules_the_whole_mha(self):
+        class SelfAttention(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mha = TDMultiheadAttention(8, 2)
+
+            def forward(self, x):
+                return self.mha(x, x, x)[0]
+
+            def functional_forward(self, inputs, states):
+                (x,) = inputs
+                (out, _), updated = self.mha.functional_forward((x, x, x), states)
+                return (out,), updated
+
+        body = SelfAttention()
+        functional.set_step_mode(body, "s")
+        net = layer.ElementWiseRecurrentContainer(body, torch.add)
+        functional.set_step_mode(net, "m")
+        x = torch.randn(3, 2, 4, 8)
+        expected = net(x)
+        assert body.mha.step_mode == "s"
+        assert body.mha.q_proj.x_cum.shape == x[0].shape
+        functional.reset_net(net)
+        functional.set_step_mode(net, "s")
+        torch.testing.assert_close(torch.stack([net(t) for t in x]), expected)
+
+    def test_checkpoint_whole_mha_preserves_hook_and_gradients(self):
+        op = TDMultiheadAttention(8, 2)
+        x = torch.randn(4, 2, 3, 8, requires_grad=True)
+        reference, _ = op(x, x, x)
+        functional.reset_net(op)
+        op.register_forward_hook(lambda m, args, out: (out[0] * 2, out[1]))
+        wrapped = memopt.checkpoint_module(op)
+        actual, weights = wrapped(x, x, x)
+        assert weights is None
+        torch.testing.assert_close(actual, reference * 2)
+        committed = base.extract_memories(op)
+        inputs = (x, *op.parameters())
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.sum(), inputs),
+            torch.autograd.grad((reference * 2).sum(), inputs),
+        )
+        assert all(a is b for a, b in zip(committed, base.memories(op)))
 
     def test_cross_attention_matches_ann_mha(self):
         query_seq = torch.randn(4, 2, 3, 8)
@@ -1470,6 +1729,25 @@ class TestTDMultiheadAttention:
                 torch.randn(1, 5, 8),
             )
 
+    @pytest.mark.parametrize("step_mode", ["s", "m"])
+    def test_causal_attention_accepts_explicit_attention_mask(self, step_mode):
+        op = TDMultiheadAttention(embed_dim=8, num_heads=2, step_mode=step_mode)
+        x = torch.randn(4, 2, 5, 8) if step_mode == "m" else torch.randn(2, 5, 8)
+        attn_mask = torch.triu(torch.full((5, 5), float("-inf")), diagonal=1)
+
+        y, _ = op(x, x, x, need_weights=False, attn_mask=attn_mask, is_causal=True)
+        functional.reset_net(op)
+        expected, _ = op(x, x, x, need_weights=False, is_causal=True)
+
+        torch.testing.assert_close(y, expected, rtol=0.0, atol=0.0)
+
+        functional.reset_net(op)
+        unmasked, _ = op(x, x, x)
+        functional.reset_net(op)
+        with_mask, _ = op(x, x, x, attn_mask=attn_mask)
+        torch.testing.assert_close(with_mask, expected)
+        assert not torch.allclose(unmasked, expected)
+
     def test_rejects_unsupported_forward_options(self):
         op = TDMultiheadAttention(embed_dim=8, num_heads=2)
         x_seq = torch.randn(4, 2, 5, 8)
@@ -1486,24 +1764,26 @@ class TestTDMultiheadAttention:
             )
         with pytest.raises(ValueError, match="average_attn_weights=False"):
             op(x_seq, x_seq, x_seq, need_weights=False, average_attn_weights=False)
-        with pytest.raises(ValueError, match="attn_mask when is_causal=True"):
-            op(
-                x_seq,
-                x_seq,
-                x_seq,
-                need_weights=False,
-                attn_mask=torch.zeros(5, 5),
-                is_causal=True,
-            )
 
-        functional.set_step_mode(op, "s")
-        x = torch.randn(2, 5, 8)
-        with pytest.raises(ValueError, match="attn_mask when is_causal=True"):
-            op(
-                x,
-                x,
-                x,
-                need_weights=False,
-                attn_mask=torch.zeros(5, 5),
-                is_causal=True,
-            )
+
+@pytest.mark.parametrize("implementation", ["cpu", "reference"])
+def test_activation_aware_scalar_parameters_do_not_build_channel_indices(
+    implementation, monkeypatch
+):
+    import importlib
+
+    module = importlib.import_module(
+        "spikingjelly._ops.activation_aware_if." + implementation
+    )
+    x = torch.tensor([[0.4, 1.1, 0.2], [0.8, 0.1, 1.0]])
+    v = torch.zeros(3)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("scalar parameters must not allocate channel indices")
+
+    monkeypatch.setattr(torch, "arange", forbidden)
+    output, final = module._forward_impl(
+        x, v, torch.tensor(1.0), torch.tensor(0.0), 3, 1, 0.0, False
+    )
+    torch.testing.assert_close(output, torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0]]))
+    torch.testing.assert_close(final, torch.tensor([0.0, 0.1, 0.0]))

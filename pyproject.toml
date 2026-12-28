@@ -1,16 +1,22 @@
 [build-system]
 requires = [
     "setuptools>=77.0.3",
-    "wheel",
 ]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools.packages.find]
-include = ["spikingjelly*"]
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.package-dir]
+spikingjelly = "spikingjelly"
+"spikingjelly._ops" = "ops"
+
+[tool.setuptools.package-data]
+"*" = ["*.cuh"]
 
 [project]
 name = "spikingjelly"
-version = "2.0.0"
+version = "2.1.0"
 description = "A deep learning framework for SNNs built on PyTorch."
 readme = {file = "README.md", content-type = "text/markdown"}
 authors = [
@@ -24,11 +30,13 @@ dependencies = [
     "torch>=2.6.0",
     "torchvision",
     "torchaudio",
+    "datasets>=5,<6",
     "h5py",
     "loguru>=0.7,<1",
     "matplotlib",
     "numpy",
     "packaging",
+    "rars>=0.13.6",
     "requests",
     "SciencePlots",
     "scipy",
@@ -44,12 +52,21 @@ classifiers = [
 license-files = ["LICENSE", "LICENSES/NOTICE"]
 
 [project.optional-dependencies]
-cupy11 = ["cupy-cuda11x"]
-cupy12 = ["cupy-cuda12x"]
 triton = ["triton>=3.2.0"]
 nir = ["nir>=1.0.7,<2", "nirtorch>=2.6,<2.7"]
-lightning = ["lightning", "jsonargparse[signatures]"]
-megatron = ["megatron-core==0.18.2; python_version >= '3.12'"]
+lightning = ["lightning", "jsonargparse[signatures]", "pillow", "torchmetrics"]
+rl = [
+    "ale-py>=0.10",
+    "cloudpickle",
+    "gymnasium[atari,box2d,classic-control,mujoco]>=1.1,<2",
+    "opencv-python-headless",
+]
+# torchaudio.load uses SoundFile on older releases and TorchCodec from 2.9.
+speech = ["soundfile", "torchcodec"]
+megatron = [
+    "megatron-core==0.18.2; python_version >= '3.12'",
+    "psutil; python_version >= '3.12'",
+]
 sglang = [
     # SGLang 0.5.17's FA4 backend targets this beta API.
     "flash-attn-4==4.0.0b19; sys_platform == 'linux'",
@@ -106,6 +123,7 @@ known-first-party = ["benchmark", "spikingjelly", "test"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["test"]
+markers = ["fp8_hardware: dedicated FP8 device numerical/training acceptance"]
 
 [tool.coverage.run]
 branch = true

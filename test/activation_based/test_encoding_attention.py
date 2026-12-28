@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from spikingjelly.activation_based import base, functional
+from spikingjelly.activation_based import functional
 from spikingjelly.activation_based.encoding import (
     LatencyEncoder,
     PeriodicEncoder,
@@ -85,6 +85,21 @@ def test_latency_encoder_places_boundary_values_at_first_and_last_step(
     assert torch.equal(spike.sum(dim=0), torch.ones_like(x))
     assert torch.equal(spike[:, 0], torch.tensor([0.0, 0.0, 0.0, 1.0]))
     assert torch.equal(spike[:, 1], torch.tensor([1.0, 0.0, 0.0, 0.0]))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("period", [20, 258, 260, 2050, 2052])
+def test_linear_latency_matches_fp32_firing_times(
+    dtype: torch.dtype, period: int
+) -> None:
+    # T - 1 can round down to T - 2 or up to T. At T=20, 0.079 is near a tie.
+    x = torch.tensor([[0.0, 0.079], [0.5, 1.0]], dtype=dtype)
+    times = ((period - 1) * (1 - x.float())).round().long()
+    expected = (torch.arange(period)[:, None, None] == times).to(x)
+
+    spikes = LatencyEncoder(period).single_step_encode(x)
+
+    torch.testing.assert_close(spikes, expected)
 
 
 def test_poisson_encoder_has_deterministic_probability_boundaries():
@@ -174,18 +189,11 @@ def test_multidimensional_attention_matches_the_direct_three_stage_equation():
     }
 
 
-def test_spiking_attention_backend_updates_all_internal_neurons(monkeypatch):
-    monkeypatch.setattr(base, "check_backend_library", lambda _backend: None)
-
+def test_spiking_attention_has_no_backend_api():
     ssa = SpikingSelfAttention(dim=8, num_heads=2)
     qka = QKAttention(dim=8, num_heads=2)
-    for attention in (ssa, qka):
-        attention.backend = "cupy"
-        assert attention.backend == "cupy"
-        assert attention.attn_lif.backend == "cupy"
-        assert attention.proj_lif.backend == "cupy"
-    assert ssa.qkv_lif.backend == "cupy"
-    assert qka.qk_lif.backend == "cupy"
+    for module in (ssa, qka, ssa.attn_lif, ssa.proj_lif, ssa.qkv_lif, qka.qk_lif):
+        assert not hasattr(module, "backend")
 
 
 def test_multidimensional_attention_dimension_subset_skips_disabled_axes():

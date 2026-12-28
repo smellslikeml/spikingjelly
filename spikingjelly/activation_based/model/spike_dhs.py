@@ -144,6 +144,8 @@ class DSpike(SurrogateFunctionBase):
 
 
 class save_v_LIFNode(LIFNode):
+    _trace_attributes = (*LIFNode._trace_attributes, "v_before_spike")
+
     def __init__(self, *args: object, **kwargs: object) -> None:
         r"""
         **API Language** - :ref:`中文 <save_v_LIFNode.__init__-cn>` | :ref:`English <save_v_LIFNode.__init__-en>`
@@ -217,21 +219,27 @@ class save_v_LIFNode(LIFNode):
         self.v = v
         return spike
 
-    def multi_step_forward(self, x_seq: torch.Tensor) -> torch.Tensor:
-        states = self.materialize_states((x_seq,), tuple(self._memories.values()), "m")
-        v = states[0]
-        spikes = []
-        observations = []
+    def _observed_sequence(self, x_seq, v, record):
+        spikes, observations = [], []
         for x in x_seq:
             spike, v, observation = self._step_with_observation(x, v)
             spikes.append(spike)
-            observations.append(observation)
+            if record:
+                observations.append(observation)
+        trace = torch.stack(observations) if record else None
+        return torch.stack(spikes), v, observation, trace
 
-        self.v = v
-        self.v_before_spike = observations[-1]
-        if self.store_v_seq:
-            self.v_seq = torch.stack(observations)
-        return torch.stack(spikes)
+    def _multi_step(self, inputs, states, store_v_seq, **kwargs):
+        v = states[0]
+        spikes, v, _, trace = self._observed_sequence(inputs[0], v, store_v_seq)
+        return (spikes,), (v, *states[1:]), trace
+
+    def multi_step_forward(self, x_seq: torch.Tensor) -> torch.Tensor:
+        v = self.materialize_states((x_seq,), tuple(self.memories()), "m")[0]
+        spikes, self.v, self.v_before_spike, self.v_seq = self._observed_sequence(
+            x_seq, v, self.store_v_seq
+        )
+        return spikes
 
 
 def getSpikingNode(v_threshold=0.5):
@@ -877,7 +885,7 @@ class newFeature(nn.Module):
             if "bn" in name or "downsample.1" in name:
                 bn_params.append(param)
             else:
-                bn_params.append(param)
+                non_bn_params.append(param)
         return bn_params, non_bn_params
 
 

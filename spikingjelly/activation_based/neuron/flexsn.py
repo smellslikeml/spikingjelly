@@ -1,15 +1,45 @@
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import functools
 import inspect
-from typing import Callable
+import weakref
+from typing import Callable, Optional
 
 import torch
 
 from .. import base
+from spikingjelly.logger import logger
 
 __all__ = ["FlexSN"]
+
+# Live FlexSN modules by id: torch.compile passes only constants to
+# _select_while_tracing, so it finds its module here.
+_SELECTION_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_NESTED_BUILD_SUPPORTED = torch.__version__ >= "2.11"
+
+
+@torch.compiler.assume_constant_result
+def _select_while_tracing(
+    owner_id: int, device: torch.device, dtype: torch.dtype
+) -> bool:
+    # Selecting the implementation may trace the core and build Triton kernels,
+    # which needs real tensors. torch.compile runs this function eagerly while
+    # tracing and keeps its result, so a first call under torch.compile, with
+    # fullgraph=True too, builds the kernels without a graph break. The build
+    # runs in a fresh thread, outside the caller's compile state. Before Torch
+    # 2.11, compile metrics are process-wide and a nested AOT trace corrupts the
+    # caller's compilation, so it returns False and the caller selects outside
+    # the graph instead.
+    module = _SELECTION_OWNERS[owner_id]
+    if module._selection_ready(device, dtype):
+        return True
+    if not _NESTED_BUILD_SUPPORTED:
+        return False
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        pool.submit(module._select_implementation, device, dtype).result()
+    return True
 
 
 def _as_tuple(value) -> tuple:
@@ -77,13 +107,14 @@ def _infer_num_inputs(core: Callable, num_states: int, num_static: int) -> int:
 
 
 class FlexSN(base.MemoryModule):
+    _trace_attributes = ("state_seqs",)
+
     def __init__(
         self,
         core: Callable,
         num_states: int,
         static_inputs: tuple[torch.Tensor, ...] = (),
         step_mode: str = "m",
-        backend: str = "triton",
         store_state_seqs: bool = False,
     ) -> None:
         r"""
@@ -99,6 +130,8 @@ class FlexSN(base.MemoryModule):
         ``core(*step_inputs, *states, *static_inputs)``，返回
         ``(*outputs, *updated_states)``。输入和输出数量由函数签名与一次单位
         张量追踪推导，``num_states`` 个更新状态始终位于返回值末尾。
+        公开和底层显式前向省略 ``static_inputs`` 时都使用当前登记值。
+        显式传入的元组只覆盖本次调用，不替换参数或缓冲区。
 
         :param core: 不捕获 Tensor 或 ``nn.Module`` 的纯单步函数。
             构造时会用与首个 static input 相同 dtype/device 的单位张量执行
@@ -109,16 +142,13 @@ class FlexSN(base.MemoryModule):
         :param static_inputs: 每个时间步复用的 Tensor。Parameter 注册为参数，
             其他 Tensor 注册为 buffer。
         :type static_inputs: tuple[torch.Tensor, ...]
-        :param step_mode: ``"s"`` 或 ``"m"``。HOP/Triton 仅支持 ``"m"``。
+        :param step_mode: ``"s"`` 或 ``"m"``；CUDA 多步调用自动选择兼容实现。
         :type step_mode: str
-        :param backend: ``"torch"``、``"hop"`` 或 ``"triton"``。
-        :type backend: str
         :param store_state_seqs: managed 多步调用是否保存完整状态序列。
         :type store_state_seqs: bool
         :raises TypeError: ``core`` 捕获 Tensor/模块，或 static input 不是 Tensor。
-        :raises ValueError: 参数或 backend/step-mode 组合无效。
+        :raises ValueError: 参数或 step_mode 无效。
         :raises RuntimeError: ``core`` 无法使用构造期单位张量执行。
-        :raises ImportError: 选择 Triton 后端但未安装 Triton。
 
         ----
 
@@ -133,6 +163,9 @@ class FlexSN(base.MemoryModule):
         from the callable signature and a unit-tensor trace; the final
         ``num_states`` returns are the updated states.
 
+        All explicit forward methods use the current registered static tensors
+        when ``static_inputs`` is omitted. A supplied tuple applies only to this call.
+
         :param core: Pure single-step callable that captures no Tensor or module.
             Construction runs ``core`` once with unit tensors matching the first
             static input's dtype/device to infer output arity; CPU float32 is
@@ -143,16 +176,13 @@ class FlexSN(base.MemoryModule):
         :param static_inputs: Tensors reused at every step. Parameters are
             registered as parameters and other tensors as buffers.
         :type static_inputs: tuple[torch.Tensor, ...]
-        :param step_mode: ``"s"`` or ``"m"``; HOP/Triton only support ``"m"``.
+        :param step_mode: ``"s"`` or ``"m"``; CUDA multi-step calls select a compatible implementation automatically.
         :type step_mode: str
-        :param backend: ``"torch"``, ``"hop"``, or ``"triton"``.
-        :type backend: str
         :param store_state_seqs: Save full state sequences for managed multi-step calls.
         :type store_state_seqs: bool
         :raises TypeError: If ``core`` captures tensors/modules or a static input is not a Tensor.
-        :raises ValueError: If an argument or backend/step-mode combination is invalid.
+        :raises ValueError: If an argument or step_mode is invalid.
         :raises RuntimeError: If ``core`` cannot run with the construction-time unit tensors.
-        :raises ImportError: If the Triton backend is selected without Triton installed.
         """
         super().__init__()
         if not callable(core):
@@ -188,23 +218,22 @@ class FlexSN(base.MemoryModule):
         self._triton_handle: int | None = None
         self._triton_handle_finalizer = None
         self._triton_runtime_dtype: torch.dtype | None = None
+        self._triton_capability: dict[tuple[torch.device, torch.dtype], bool] = {}
         self.state_seqs: tuple[torch.Tensor, ...] | None = None
         self._store_state_seqs = bool(store_state_seqs)
 
         self._infer_output_arity()
         self.step_mode = step_mode
-        self.backend = backend
+        _SELECTION_OWNERS[id(self)] = self
 
     @property
     def static_inputs(self) -> tuple[torch.Tensor, ...]:
         return tuple(getattr(self, name) for name in self._static_input_names)
 
-    @property
-    def states(self) -> tuple[torch.Tensor | None, ...]:
+    def _get_states(self) -> tuple[torch.Tensor | None, ...]:
         return tuple(self._memories[name] for name in self._state_names)
 
-    @states.setter
-    def states(self, values: tuple[torch.Tensor, ...]) -> None:
+    def _set_states(self, values: tuple[torch.Tensor, ...]) -> None:
         values = tuple(values)
         if len(values) != self.num_states:
             raise ValueError(
@@ -214,6 +243,8 @@ class FlexSN(base.MemoryModule):
             if not isinstance(value, torch.Tensor):
                 raise TypeError("FlexSN states must be tensors.")
             self._memories[name] = value
+
+    states = property(_get_states, _set_states)
 
     @property
     def store_state_seqs(self) -> bool:
@@ -225,28 +256,6 @@ class FlexSN(base.MemoryModule):
         self.state_seqs = None
 
     @property
-    def supported_backends(self) -> tuple[str, ...]:
-        return ("torch", "hop", "triton")
-
-    @property
-    def backend(self) -> str:
-        return self._backend
-
-    @backend.setter
-    def backend(self, value: str) -> None:
-        if value not in self.supported_backends:
-            raise NotImplementedError(f"Unsupported FlexSN backend: {value!r}.")
-        if value != "torch" and self.step_mode != "m":
-            raise RuntimeError(f"FlexSN backend={value!r} requires step_mode='m'.")
-        if value == "triton":
-            base.check_backend_library(value)
-        self._backend = value
-        if hasattr(self, "state_seqs"):
-            self.state_seqs = None
-        if hasattr(self, "_triton_handle"):
-            self._build_triton_runtime()
-
-    @property
     def step_mode(self) -> str:
         return self._step_mode
 
@@ -254,11 +263,6 @@ class FlexSN(base.MemoryModule):
     def step_mode(self, value: str) -> None:
         if value not in ("s", "m"):
             raise ValueError(f"Unsupported FlexSN step_mode: {value!r}.")
-        backend = getattr(self, "_backend", "torch")
-        if value == "s" and backend != "torch":
-            raise RuntimeError(
-                f"FlexSN backend={backend!r} does not support step_mode='s'."
-            )
         self._step_mode = value
         if hasattr(self, "state_seqs"):
             self.state_seqs = None
@@ -400,9 +404,60 @@ class FlexSN(base.MemoryModule):
         inputs: tuple[torch.Tensor, ...],
         states: tuple[object, ...],
         *,
-        static_inputs: tuple[torch.Tensor, ...],
+        static_inputs: Optional[tuple[torch.Tensor, ...]] = None,
         **kwargs: object,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
+        r"""
+        **API Language** - :ref:`中文 <FlexSN.single_step_functional_forward-cn>` | :ref:`English <FlexSN.single_step_functional_forward-en>`
+
+        ----
+
+        .. _FlexSN.single_step_functional_forward-cn:
+
+        * **中文**
+
+        使用已物化的状态计算一步，不写入模块或记录轨迹。
+
+        :param inputs: 单步输入。
+        :type inputs: tuple[torch.Tensor, ...]
+        :param states: 与单步输入元素数、类型、设备一致的状态张量。
+        :type states: tuple[object, ...]
+        :param static_inputs: 默认为 ``None``，使用已登记的张量。每个张量须与输入的
+            dtype 和设备一致，元素数为 1 或与单步输入相同。
+        :type static_inputs: Optional[tuple[torch.Tensor, ...]]
+        :param kwargs: 保留的关键字参数。
+        :type kwargs: object
+        :return: 输出元组和末态元组。
+        :rtype: tuple[tuple[torch.Tensor, ...], tuple[object, ...]]
+        :raises TypeError: 输入、状态、静态输入或核心函数的返回值含非张量。
+        :raises ValueError: 张量个数、元素数、dtype 或设备不匹配。
+
+        ----
+
+        .. _FlexSN.single_step_functional_forward-en:
+
+        * **English**
+
+        Run one step from materialized states without recording traces.
+
+        :param inputs: Input tensors for one step.
+        :type inputs: tuple[torch.Tensor, ...]
+        :param states: State tensors matching the element count, dtype and device
+            of one input step.
+        :type states: tuple[object, ...]
+        :param static_inputs: Use registered tensors when ``None`` (default). Each tensor must
+            match the input dtype and device and contain either one element or
+            as many elements as one input step.
+        :type static_inputs: Optional[tuple[torch.Tensor, ...]]
+        :param kwargs: Reserved keyword arguments.
+        :type kwargs: object
+        :return: Output tuple and final state tuple.
+        :rtype: tuple[tuple[torch.Tensor, ...], tuple[object, ...]]
+        :raises TypeError: An input, state, static input or core result is not a tensor.
+        :raises ValueError: Tensor counts, element counts, dtypes or devices do not match.
+        """
+        if static_inputs is None:
+            static_inputs = self.static_inputs
         return self._core_step(inputs, states, tuple(static_inputs))
 
     def _torch_scan(
@@ -470,7 +525,8 @@ class FlexSN(base.MemoryModule):
         static_inputs: tuple[torch.Tensor, ...],
         store_state_seqs: bool,
     ):
-        from ..triton_kernel.flexsn.hop import _eager_scan, _hop_scan
+        from ..._ops.flexsn.hop import _eager_scan
+        from .flexsn_hop import _hop_scan
 
         num_outputs = self._num_outputs
         flat_args = (*inputs, *states, *static_inputs)
@@ -488,7 +544,7 @@ class FlexSN(base.MemoryModule):
         state_results = tuple(results[num_outputs : num_outputs + self.num_states])
         if store_state_seqs:
             state_seqs = state_results
-            states = tuple(sequence[-1] for sequence in state_seqs)
+            states = tuple(sequence[-1].clone() for sequence in state_seqs)
         else:
             state_seqs = None
             states = state_results
@@ -499,21 +555,21 @@ class FlexSN(base.MemoryModule):
         dtype: torch.dtype,
         device: torch.device,
     ) -> None:
+        if device.type != "cuda":
+            raise RuntimeError("FlexSN Triton lowering requires CUDA tensors.")
         if self._triton_handle is not None:
             if self._triton_runtime_dtype == dtype:
                 return
             self._release_triton_runtime()
         if not torch.cuda.is_available():
-            raise RuntimeError("FlexSN backend='triton' requires CUDA.")
+            raise RuntimeError("FlexSN Triton lowering requires CUDA.")
 
-        from ..triton_kernel.flexsn.custom_ops import (
-            attach_flexsn_handle_finalizer,
-            register_flexsn_kernel_handle,
+        from ..._ops.flexsn.triton import (
+            _attach_handle_finalizer,
+            _register_kernel_handle,
         )
-        from ..triton_kernel.flexsn.kernel import (
-            build_inference_kernels,
-            build_training_kernels,
-        )
+        from ..._ops.flexsn.kernel import _build_kernels
+        from .flexsn_trace import _trace_core
 
         total_states = self.num_states + len(self._static_input_names)
         examples = tuple(
@@ -521,49 +577,15 @@ class FlexSN(base.MemoryModule):
             for _ in range(self._num_inputs + total_states)
         )
         wrapped = self._wrapped_core(self._num_inputs, self._num_outputs)
-        with torch.enable_grad():
-            inference_kernel, final_kernel, inference_info = build_inference_kernels(
-                wrapped,
-                self._num_inputs,
-                total_states,
-                self._num_outputs,
-                examples,
-            )
-            forward_kernel, backward_kernel, training_info = build_training_kernels(
-                wrapped,
-                self._num_inputs,
-                total_states,
-                self._num_outputs,
-                examples,
-            )
-        self._triton_handle = register_flexsn_kernel_handle(
-            inference_kernel=inference_kernel,
-            inference_info=inference_info,
-            inference_final_state_kernel=final_kernel,
-            forward_kernel=forward_kernel,
-            backward_kernel=backward_kernel,
-            training_info=training_info,
+        graphs = _trace_core(wrapped, examples, self._num_outputs, total_states)
+        kernels = _build_kernels(
+            wrapped.__name__, self._num_inputs, total_states, self._num_outputs, *graphs
         )
-        self._triton_handle_finalizer = attach_flexsn_handle_finalizer(
+        self._triton_handle = _register_kernel_handle(**kernels)
+        self._triton_handle_finalizer = _attach_handle_finalizer(
             self, self._triton_handle
         )
         self._triton_runtime_dtype = dtype
-
-    def _build_triton_runtime(self) -> None:
-        if (
-            self.backend != "triton"
-            or self.step_mode != "m"
-            or self._triton_handle is not None
-            or not torch.cuda.is_available()
-        ):
-            return
-        static_inputs = self.static_inputs
-        dtype = static_inputs[0].dtype if static_inputs else torch.float32
-        device = next(
-            (tensor.device for tensor in static_inputs if tensor.device.type == "cuda"),
-            torch.device("cuda", torch.cuda.current_device()),
-        )
-        self._ensure_triton_runtime(dtype, device)
 
     def _infer_output_arity(self) -> None:
         static_inputs = self.static_inputs
@@ -597,7 +619,7 @@ class FlexSN(base.MemoryModule):
         store_state_seqs: bool,
         reference: torch.Tensor,
     ):
-        from ..triton_kernel.flexsn.custom_ops import (
+        from ..._ops.flexsn.triton import (
             flexsn_triton_inference,
             flexsn_triton_training,
         )
@@ -615,11 +637,66 @@ class FlexSN(base.MemoryModule):
         state_results = tuple(results[num_outputs : num_outputs + self.num_states])
         if store_state_seqs:
             state_seqs = state_results
-            states = tuple(sequence[-1] for sequence in state_seqs)
+            states = tuple(sequence[-1].clone() for sequence in state_seqs)
         else:
             states = state_results
             state_seqs = None
         return outputs, states, state_seqs
+
+    def _selection_ready(self, device: torch.device, dtype: torch.dtype) -> bool:
+        capable = self._triton_capability.get((device, dtype))
+        if capable is None:
+            return False
+        return not capable or (
+            self._triton_handle is not None and self._triton_runtime_dtype == dtype
+        )
+
+    @torch.compiler.disable
+    def _select_implementation(self, device: torch.device, dtype: torch.dtype) -> None:
+        from ..._ops.triton_runtime import type_dict
+
+        key = (device, dtype)
+        if dtype not in type_dict:
+            self._triton_capability[key] = False
+            logger.info(
+                "FlexSN selection device={} dtype={} implementation=hop "
+                "reason=no Triton dtype mapping",
+                device,
+                dtype,
+            )
+            return
+        if key in self._triton_capability:
+            if self._triton_capability[key]:
+                # Rebuild after deepcopy, pickling, `.to()` or another dtype.
+                self._ensure_triton_runtime(dtype, device)
+            return
+        try:
+            self._ensure_triton_runtime(dtype, device)
+        except (
+            ImportError,
+            OSError,
+            NotImplementedError,
+            torch.fx.proxy.TraceError,
+        ) as error:
+            self._triton_capability[key] = False
+            logger.info(
+                "FlexSN selection device={} dtype={} implementation=hop reason={}",
+                device,
+                dtype,
+                error,
+            )
+        else:
+            self._triton_capability[key] = True
+            logger.info(
+                "FlexSN selection device={} dtype={} implementation=triton",
+                device,
+                dtype,
+            )
+
+    def _prepare_implementation(self, device: torch.device, dtype: torch.dtype) -> bool:
+        if not _select_while_tracing(id(self), device, dtype):
+            self._select_implementation(device, dtype)
+        return self._triton_capability[(device, dtype)]
 
     def _multi_step(
         self,
@@ -629,36 +706,90 @@ class FlexSN(base.MemoryModule):
         store_state_seqs: bool,
     ):
         reference = self._validate_operands(inputs, states, static_inputs, "m")
-        if self.backend == "torch":
+        if reference.device.type != "cuda":
             return self._torch_scan(inputs, states, static_inputs, store_state_seqs)
-        if self.backend == "hop":
-            return self._hop_scan(inputs, states, static_inputs, store_state_seqs)
-        if self.backend == "triton":
+        if self._prepare_implementation(reference.device, reference.dtype):
             return self._triton_scan(
                 inputs, states, static_inputs, store_state_seqs, reference
             )
-        raise ValueError(self.backend)
+        return self._hop_scan(inputs, states, static_inputs, store_state_seqs)
 
     def multi_step_functional_forward(
         self,
         inputs: tuple[torch.Tensor, ...],
         states: tuple[object, ...],
         *,
-        static_inputs: tuple[torch.Tensor, ...],
+        static_inputs: Optional[tuple[torch.Tensor, ...]] = None,
         **kwargs: object,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
+        r"""
+        **API Language** - :ref:`中文 <FlexSN.multi_step_functional_forward-cn>` | :ref:`English <FlexSN.multi_step_functional_forward-en>`
+
+        ----
+
+        .. _FlexSN.multi_step_functional_forward-cn:
+
+        * **中文**
+
+        使用已物化的状态计算整个时间序列，不写入模块或记录轨迹。
+
+        :param inputs: 第 0 维为时间维，长度相同且非空的输入序列。
+        :type inputs: tuple[torch.Tensor, ...]
+        :param states: 与单步输入元素数、类型、设备一致的状态张量。
+        :type states: tuple[object, ...]
+        :param static_inputs: 默认为 ``None``，使用已登记的张量。每个张量须与输入的
+            dtype 和设备一致，元素数为 1 或与单步输入相同。
+        :type static_inputs: Optional[tuple[torch.Tensor, ...]]
+        :param kwargs: 保留的关键字参数。
+        :type kwargs: object
+        :return: 输出元组和末态元组。
+        :rtype: tuple[tuple[torch.Tensor, ...], tuple[object, ...]]
+        :raises TypeError: 输入、状态、静态输入或核心函数的返回值含非张量。
+        :raises ValueError: 张量个数、元素数、dtype 或设备不匹配，或时间维缺失、为空或长度不一致。
+
+        ----
+
+        .. _FlexSN.multi_step_functional_forward-en:
+
+        * **English**
+
+        Run a full sequence from materialized states without recording traces.
+
+        :param inputs: Sequences with the same nonzero length on axis 0.
+        :type inputs: tuple[torch.Tensor, ...]
+        :param states: State tensors matching the element count, dtype and device
+            of one input step.
+        :type states: tuple[object, ...]
+        :param static_inputs: Use registered tensors when ``None`` (default). Each tensor must
+            match the input dtype and device and contain either one element or
+            as many elements as one input step.
+        :type static_inputs: Optional[tuple[torch.Tensor, ...]]
+        :param kwargs: Reserved keyword arguments.
+        :type kwargs: object
+        :return: Output tuple and final state tuple.
+        :rtype: tuple[tuple[torch.Tensor, ...], tuple[object, ...]]
+        :raises TypeError: An input, state, static input or core result is not a tensor.
+        :raises ValueError: Tensor counts, element counts, dtypes or devices do not match,
+            or a time dimension is missing, empty or differs in length.
+        """
+        if static_inputs is None:
+            static_inputs = self.static_inputs
         outputs, states, _ = self._multi_step(
             inputs, states, tuple(static_inputs), False
         )
         return outputs, states
 
-    def forward(self, *inputs: torch.Tensor):
+    def forward(self, *inputs: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, ...]:
         static_inputs = self.static_inputs
         if self.step_mode == "m" and inputs:
             if inputs[0].dim() == 0:
                 raise ValueError("FlexSN multi-step inputs must have a time dimension.")
             if inputs[0].shape[0] == 0:
                 raise ValueError("FlexSN does not support empty multi-step inputs.")
+            if inputs[0].is_cuda:
+                # Select before any computation: if torch.compile must break the
+                # graph here, it resumes on the inputs, not on intermediate views.
+                self._prepare_implementation(inputs[0].device, inputs[0].dtype)
         states = self.materialize_states(inputs, self.states, self.step_mode)
         if self.step_mode == "s":
             outputs, states = self.single_step_functional_forward(
@@ -669,7 +800,8 @@ class FlexSN(base.MemoryModule):
             outputs, states, self.state_seqs = self._multi_step(
                 inputs, states, static_inputs, self.store_state_seqs
             )
-        self.states = states
+        # Dynamo can defer property setters until after explicit memories are restored.
+        self._set_states(states)
         return outputs[0] if len(outputs) == 1 else outputs
 
     def _release_triton_runtime(self) -> None:
@@ -682,8 +814,8 @@ class FlexSN(base.MemoryModule):
 
     def _apply(self, fn):
         self._release_triton_runtime()
+        self._triton_capability.clear()
         result = super()._apply(fn)
-        self._build_triton_runtime()
         return result
 
     def __deepcopy__(self, memo):
@@ -701,6 +833,7 @@ class FlexSN(base.MemoryModule):
         result._triton_handle = None
         result._triton_handle_finalizer = None
         result._triton_runtime_dtype = None
+        _SELECTION_OWNERS[id(result)] = result
         return result
 
     def __getstate__(self):
@@ -710,6 +843,15 @@ class FlexSN(base.MemoryModule):
         state["_triton_runtime_dtype"] = None
         return state
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        _SELECTION_OWNERS[id(self)] = self
+
+    def _replicate_for_data_parallel(self):
+        replica = super()._replicate_for_data_parallel()
+        _SELECTION_OWNERS[id(replica)] = replica
+        return replica
+
     def extra_repr(self) -> str:
         core_name = getattr(self.core, "__name__", type(self.core).__name__)
         if isinstance(self.core, functools.partial):
@@ -717,5 +859,5 @@ class FlexSN(base.MemoryModule):
         return (
             f"core={core_name}, num_states={self.num_states}, "
             f"num_static_inputs={len(self._static_input_names)}, "
-            f"step_mode={self.step_mode!r}, backend={self.backend!r}"
+            f"step_mode={self.step_mode!r}"
         )

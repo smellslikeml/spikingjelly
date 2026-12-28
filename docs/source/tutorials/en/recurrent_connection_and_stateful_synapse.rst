@@ -7,30 +7,38 @@ Author: `fangwei123456 <https://github.com/fangwei123456>`_
 
 Self-connected Modules
 -----------------------------
-Recurrent connection is the connection from outputs to inputs, e.g., the SRNN(recurrent networks of spiking neurons) in [#Effective]_, which are shown in the following figure:
+A recurrent connection feeds an earlier output back into the network. The figure
+shows a spiking recurrent neural network from [#Effective]_.
 
 .. image:: ../../_static/tutorials/15_recurrent_connection_and_stateful_synapse/SRNN_example.*
     :width: 100%
 
-We can add recurrent connection to modules by SpikingJelly easily. Considering the most simple case that we add a recurrent connection to the spiking neruons layer to make its \
-outputs :math:`s[t]` at time-step :math:`t` add to the external input :math:`x[t+1]` as the input to the neuron at the next time-step. We can use :class:`spikingjelly.activation_based.layer.ElementWiseRecurrentContainer` to implement this idea.\ 
-:class:`ElementWiseRecurrentContainer <spikingjelly.activation_based.layer.ElementWiseRecurrentContainer>` is a container that add a recurrent connection to any ``sub_module``.\ 
-The connection can be specified as a user-defined element-wise operation :math:`z=f(x, y)`. Denote :math:`x[t]` as the external input for the whole module (container and ``sub_module``) at time-step :math:`t`, :math:`i[t]` and :math:`y[t]` are the input and output of ``sub_module`` \
-(note that :math:`y[t]` is also the outputs of the whole module), then we can get
+:class:`~spikingjelly.activation_based.layer.ElementWiseRecurrentContainer`
+calls ``element_wise_function(previous, current)`` before running the body.
+The input and output shapes must match at every step.
+
+For stateful feedback, use a module with an explicit transition.
+Construction checks module interfaces. Test custom dynamics with
+``net.functional_forward`` too. Overriding only ``SimpleIFNode.neuronal_charge``
+raises ``NotImplementedError`` on that call. Implement
+``single_step_functional_forward`` as well, as shown in :doc:`neuron`.
+
+Let :math:`x[t]` denote the external input and :math:`i[t]` and :math:`y[t]`
+the input and output of the wrapped module at step :math:`t`.
 
 .. math::
 
-    i[t] = f(x[t], y[t-1])
+    i[t] = f(y[t-1], x[t])
 
 where :math:`f` is a user-defined element-wise function. We regard :math:`y[-1] = 0`.
 
-Let us use ``ElementWiseRecurrentContainer`` to wrap one IF neuron. We set the element-wise function as addition:
+Use ``ElementWiseRecurrentContainer`` to wrap one IF neuron. We set the element-wise function as addition:
 
 .. math::
 
     i[t] = x[t] + y[t-1].
 
-The external intpus are :math:`x[t]=[1.5, 0, ..., 0]`:
+The first input is 1.5. All subsequent inputs are zero.
 
 .. code-block:: python
 
@@ -40,10 +48,7 @@ The external intpus are :math:`x[t]=[1.5, 0, ..., 0]`:
     T = 8
     N = 1
 
-    def element_wise_add(x, y):
-        return x + y
-
-    net = layer.ElementWiseRecurrentContainer(neuron.IFNode(), element_wise_add)
+    net = layer.ElementWiseRecurrentContainer(neuron.IFNode(), torch.add)
     print(net)
     x = torch.zeros([T, N])
     x[0] = 1.5
@@ -52,17 +57,10 @@ The external intpus are :math:`x[t]=[1.5, 0, ..., 0]`:
 
     functional.reset_net(net)
 
-The outputs are:
+The network produces the following spikes.
 
 .. code-block:: bash
 
-    ElementWiseRecurrentContainer(
-    element-wise function=<function element_wise_add at 0x00000158FC15ACA0>, step_mode=s
-    (sub_module): IFNode(
-        v_threshold=1.0, v_reset=0.0, detach_reset=False, step_mode=s, backend=torch
-        (surrogate_function): Sigmoid(alpha=4.0, spiking=True)
-    )
-    )
     0 x[t]=tensor([1.5000]), s[t]=tensor([1.])
     1 x[t]=tensor([0.]), s[t]=tensor([1.])
     2 x[t]=tensor([0.]), s[t]=tensor([1.])
@@ -72,9 +70,23 @@ The outputs are:
     6 x[t]=tensor([0.]), s[t]=tensor([1.])
     7 x[t]=tensor([0.]), s[t]=tensor([1.])
 
-We can find that even when :math:`t \ge 1`, :math:`x[t]=0`, the neuron can still fire spikes because of the recurrent connection.
+The first spike feeds back into the next step. This keeps the neuron firing
+even when every subsequent external input is zero.
 
-We can use :class:`spikingjelly.activation_based.layer.LinearRecurrentContainer` to implement the more complex recurrent connection.
+The container stores feedback in ``y`` and the neuron stores its voltage in
+``sub_module.v``. Use ``net.reset()`` to clear feedback only. To reset both
+states, call ``functional.reset_net(net)``. To truncate both gradient paths,
+call ``functional.detach_net(net)``.
+
+If a regular call fails midway through a sequence, reset the network before
+reuse. For ``functional_forward`` to preserve module state, plain callbacks
+must be stateless.
+See :doc:`../../APIs/spikingjelly.activation_based.base` for a replay example.
+
+:class:`~spikingjelly.activation_based.layer.LinearRecurrentContainer` learns
+a projection of the current input concatenated with the previous output.
+With ``bias=False`` and a fixed weight matrix :math:`[I\;R]`, each row of the
+wrapped module's input is :math:`x[t]+y[t-1]R^\top`.
 
 Stateful Synapse
 -----------------------
@@ -94,9 +106,7 @@ we can get the stateful synapse:
 
 Experiments on Sequential FashionMNIST
 ------------------------------------------
-Now let us do some simple experiments on Sequential FashionMNIST to verify whether the recurrent connection or the stateful synapse can promote the network's \
-ability on the memory task. The Sequential FashionMNIST dataset is a modified FashionMNIST dataset. Images will be sent to the network row by row or column by column, rather than \
-be sent entirely. To classify correctly, the network should have good memory ability. We will send images column by column, which is similar to how humans read the book from left to right:
+You will compare three networks on Sequential FashionMNIST, where each image arrives one column at a time. The networks must retain information from earlier columns to classify the image:
 
 .. image:: ../../_static/tutorials/recurrent_connection_and_stateful_synapse/samples/a.*
     :width: 50%
@@ -106,21 +116,13 @@ The following figure shows the column that is being sent:
 .. image:: ../../_static/tutorials/recurrent_connection_and_stateful_synapse/samples/b.*
     :width: 50%
 
-First, let us import some packages:
+Import the modules needed to define and run the networks:
 
 .. code:: python
 
     import torch
     import torch.nn as nn
-    import torch.nn.functional as F
-    import torchvision.datasets
     from spikingjelly.activation_based import neuron, surrogate, layer, functional
-    from torch.cuda import amp
-    import os, argparse
-    from torch.utils.tensorboard import SummaryWriter
-    import time
-    import datetime
-    import sys
 
 Define the plain feedforward network ``PlainNet``:
 
@@ -179,6 +181,22 @@ By adding a recurrent connection implemented by :class:`spikingjelly.activation_
             return self.fc(x).mean(0)
 
 
+The three networks read the image column by column, so the input is a sequence whose
+time dimension is the image width. The same setup applies to all of them:
+
+.. code:: python
+
+    net = FeedBackNet()
+    # 'functional.set_step_mode' will not set neurons in LinearRecurrentContainer to use step_mode = 'm'
+    functional.set_step_mode(net, step_mode='m')
+    img = torch.rand(2, 1, 28, 28)
+    img = img.squeeze(1).permute(2, 0, 1)  # [N, 1, H, W] -> [W, N, H], regarded as [T, N, H]
+    out_fr = net(img)
+    print(out_fr.shape)  # torch.Size([2, 10])
+    # the neurons of the SNN have "memory", so reset them between batches
+    functional.reset_net(net)
+
+
 The following figure shows the network structure of three networks:
 
 .. image:: ../../_static/tutorials/recurrent_connection_and_stateful_synapse/ppt/nets.png
@@ -186,40 +204,21 @@ The following figure shows the network structure of three networks:
 
 The complete codes are saved in `spikingjelly.activation_based.examples.rsnn_sequential_fmnist <https://github.com/fangwei123456/spikingjelly/blob/master/spikingjelly/activation_based/examples/rsnn_sequential_fmnist.py>`_. We can run by the following commands:
 
-.. code:: shell
+.. code-block:: shell
 
-    usage: rsnn_sequential_fmnist.py [-h] [-model MODEL] [-device DEVICE] [-b B] [-epochs N] [-j N] [-data-dir DATA_DIR] [-out-dir OUT_DIR] [-resume RESUME] [-amp] [-cupy] [-opt OPT] [-momentum MOMENTUM] [-lr LR]
-
-    Classify Sequential Fashion-MNIST
-
-    optional arguments:
-    -h, --help          show this help message and exit
-    -model MODEL        use which model, "plain", "ss" (StatefulSynapseNet) or "fb" (FeedBackNet)
-    -device DEVICE      device
-    -b B                batch size
-    -epochs N           number of total epochs to run
-    -j N                number of data loading workers (default: 4)
-    -data-dir DATA_DIR  root dir of Fashion-MNIST dataset
-    -out-dir OUT_DIR    root dir for saving logs and checkpoint
-    -resume RESUME      resume from the checkpoint path
-    -amp                automatic mixed precision training
-    -cupy               use cupy backend
-    -opt OPT            use which optimizer. SDG or Adam
-    -momentum MOMENTUM  momentum for SGD
-    -lr LR              learning rate
-
+    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist --help
 
 Train three networks:
 
 .. code:: shell
 
-    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -cupy -opt sgd -lr 0.1 -j 8 -model plain
+    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -opt sgd -lr 0.1 -j 8 -model plain
 
-    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -cupy -opt sgd -lr 0.1 -j 8 -model fb
+    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -opt sgd -lr 0.1 -j 8 -model fb
 
-    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -cupy -opt sgd -lr 0.1 -j 8 -model ss
+    python -m spikingjelly.activation_based.examples.rsnn_sequential_fmnist -device cuda:0 -b 256 -epochs 64 -data-dir /datasets/FashionMNIST/ -amp -opt sgd -lr 0.1 -j 8 -model ss
 
-The following figures show the accuracy curves during training:
+Reference results for the three training commands above:
 
 .. image:: ../../_static/tutorials/recurrent_connection_and_stateful_synapse/rsnn_train_acc.*
     :width: 100%
@@ -229,7 +228,7 @@ The following figures show the accuracy curves during training:
     :width: 100%
 
 
-We can find that both ``StatefulSynapseNet`` and ``FeedBackNet`` have higher accuracy than ``PlainNet``, indicating that recurrent connection and stateful synapse can promote the network's memory ability.
+In these runs, ``StatefulSynapseNet`` and ``FeedBackNet`` reach higher accuracy than ``PlainNet`` on the column-by-column classification task.
 
 .. [#Effective] Yin B, Corradi F, Bohté S M. Effective and efficient computation with multiple-timescale spiking recurrent neural networks[C]//International Conference on Neuromorphic Systems 2020. 2020: 1-8.
 

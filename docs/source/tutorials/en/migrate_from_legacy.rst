@@ -1,142 +1,151 @@
-Migrate From Old Versions
+Upgrade to SpikingJelly 2
 =======================================
 
 Author: `fangwei123456 <https://github.com/fangwei123456>`_
 
 中文版： :doc:`../cn/migrate_from_legacy`
 
-There is some difference between the old and new versions of SpikingJelly. We recommend the users read this \
-tutorial if they are familiar with the old version and want to try the new version. SpikingJelly has nice compatibility \
-for the old version, and the users do not need to do much change to their codes to Migrate from the old version to the new version.
+Check the section for your installed version before upgrading. Minor versions may
+require migration; pin ``spikingjelly>=2.0,<2.1`` to retain the 2.0 interfaces.
 
-We also recommend that the users read the tutorial :doc:`./basic_concept`
-
-The old version of SpikingJelly means the version number ``<=0.0.0.0.12``.
-
-Rename of Packages
+2.0.0 to 2.1.0: neuron interfaces
 -------------------------------------------
-In the new version, SpikingJelly renames some sub-packages, which are:
 
-===============  ==================
-Old              New            
-===============  ==================
-clock_driven     activation_based
-event_driven     timing_based    
-===============  ==================
+``BaseNode`` subclasses implement single-step and multi-step dynamics
+independently. Overriding a single step does not change sequence execution,
+even with ``store_v_seq=True``. To share a sequence implementation between
+ordinary and explicit calls, implement ``_multi_step(inputs, states,
+store_v_seq, **kwargs)``. Move sequence logic from ``multi_step_functional_forward``
+there, or override both sequence entry points. Return final states in
+registration order and leave the input states and live memories unchanged.
+The base class commits the result for ordinary calls. A direct subclass with
+no sequence implementation raises on multi-step calls.
 
-Step Mode and Propagation Patterns
--------------------------------------------
-All modules in the old version (``<=0.0.0.0.12``) of SpikingJelly are the single-step modules by default, except for the module that has the prefix ``MultiStep``.\
+Use the Simple family to run ``single_step_forward`` at every step of an
+ordinary sequence. If you change that method or the charge, fire or reset
+equations, implement the same dynamics in ``single_step_functional_forward``.
+Explicit sequences use this method at every step. See :doc:`neuron`.
 
-The new version of SpikingJelly does not use the prefix to distinguish the single/multi-step module. Now the step mode is controlled by the module itself, which is \
-the attribute ``step_mode``. Refer to :doc:`./basic_concept` for more details.
+The functional API adds ``liaf_multi_step``, ``raf_multi_step``, ``klif_multi_step``,
+``cuba_lif_multi_step``, ``clif_multi_step``, ``ternary_if_multi_step`` and
+``ternary_lif_multi_step``. Check each function's state and trajectory returns.
 
-Hence, there is no multi-step module defined additionally in the new version of SpikingJelly. Now one module can be both the single-step module and the multi-step module, which is determined by ``step_mode`` is ``'s'`` or ``'m'``.\
-In the old version of SpikingJelly, if we want to use the LIF neuron with single-step, we write codes as:
+Other required migrations from 2.0.0:
 
-.. code-block:: python
+* ST-BIF functions return ``(out, q, acc_q)`` instead of four values; explicit
+  module state is ``(q, acc_q)``. Replace ``cur_output`` access with returned
+  outputs, which are scaled by ``q_threshold``. Rebuild native extensions and
+  regenerate compiled/exported graphs.
+* Delete ``invalidate_reset_cache`` imports and calls. ``reset_net`` traverses the
+  current model; recollect any caller-owned reset snapshot after structural changes.
+* For nested modules, replace local state tuples with
+  ``tuple(base.extract_memories(module))`` after ``functional.reset_net(module)``.
+  Use ``functional.detach_net(module)`` to truncate the whole subtree.
+  See :doc:`../../APIs/spikingjelly.activation_based.base` for the state order.
+* DropConnect starts with one empty weight mask and, with bias, one empty bias
+  mask. Activation states follow the masks. For example, ``activation=neuron.IFNode()``
+  with bias starts at ``(None, None, 0.0)``. Customize invariant boolean masks
+  through ``_sample_masks``. The parameter keys in ``state_dict`` are unchanged.
+* ``DropConnectLinear.reset()`` clears only the masks and preserves the
+  activation state. Local resets on TD MHA and SpikeZIP attention also
+  preserve child states. Use ``functional.reset_net(op)`` between independent
+  sequences.
+* Reset neurons before changing input shape, or supply matching explicit states.
+  Materialized state shape mismatches now raise instead of silently resetting.
+* Replace non-spiking decoder spellings ``last_mem`` and ``last-me`` with
+  ``last-mem``; unsupported values now raise at construction.
 
-    from spikingjelly.clock_driven import neuron
+For older interfaces, use the table below and check arguments, returns and
+checkpoint keys against the linked APIs.
 
-    lif = neuron.LIFNode()
+2.0: automatic execution and interface migration
+------------------------------------------------
 
-In the new version of SpikingJelly, all modules are single-step modules by default. We write codes similar to the old version, except we replace ``clock_driven``with ``activation_based``: 
+.. list-table:: Previous usage and current usage
+    :header-rows: 1
+    :widths: 40 60
 
-.. code-block:: python
+    * - Previous usage
+      - Current usage
+    * - Neuron ``backend=`` or assignment to ``.backend``
+      - Remove configuration; move modules and inputs to the same device
+    * - ``functional.set_backend`` or ``supported_backends``
+      - Remove calls; use ``functional.neuron_implementation`` for diagnostics
+    * - Backend-specific functional functions
+      - Use public ``if_step``, ``lif_step`` or ``*_multi_step``; check arguments/results
+    * - Private imports from ``cuda_kernel/`` or ``triton_kernel/``
+      - Use public neuron, functional or precision APIs, not ``spikingjelly._ops``
+    * - Experimental IF/LIF/PLIF classes
+      - Use ``IFNode``, ``LIFNode`` and ``ParametricLIFNode``
+    * - Auto CUDA and retired code/inference-graph generators
+      - Use ``FlexSN`` for custom dynamics; stop maintaining generated legacy kernels
+    * - ``FlexSNKernel`` or ``FlexSN.kernel``
+      - Pass explicit states to ``FlexSN.functional_forward``. Omit ``static_inputs`` to use the registered tensors.
+    * - ``SpikeLinear``, ``SpikeConv*``, ``spike_linear`` or ``spike_conv*``
+      - Ordinary Linear/Conv plus memopt; retained fused/packed/sparse projections for specific algorithms
+    * - CuPy dependencies and ``cupy11``/``cupy12`` extras
+      - Remove them; install Triton or build optional native CUDA extensions
+    * - ``STBIFNeuron``
+      - ``STBIFNode``
+    * - Positional ``tau`` and ``detach_reset`` of Spikformer
+      - Pass them as keyword arguments
+    * - ``cuda_threads``, ``cuda_compiler_options``, ``cuda_compiler_backend``,
+        ``save_spike_as_bool_in_neuron_kernel``, ``save_bool_spike_level`` and
+        the matching ``SJ_*`` variables
+      - Delete them
+    * - ``MSTDPLearner(..., batch_size=...)``
+      - Delete ``batch_size``; call ``reset()`` before the batch size changes
+    * - FPTT/OTTT/SLTT imports and old STDP example paths
+      - ``spikingjelly.activation_based.learning.online_learning``
+        (``ottt_online_training`` also covers SLTT); examples live in
+        ``spikingjelly.activation_based.examples.plasticity.{stdp_trace,mstdp,mstdpet,stdp_mnist}``
+    * - Tempotron ``T``/``ret_type``, dense-spike forward, ``mse_loss`` and the
+        checkpoint key ``model.summation_layer.weight``
+      - Use ``duration``. ``forward(spike_times, input_indices, batch_offsets)``
+        returns ``(v_max, t_peak, t_spike)``. Write the loss yourself. The
+        checkpoint key is ``weight``
+    * - ``GaussianTuning.encode``
+      - ``forward``; the checkpoint buffers are ``mu`` and ``sigma2``
+    * - Inference artifacts of schema v1
+      - Re-export them; loaders accept schema v2 only
 
-    from spikingjelly.activation_based import neuron
+Old code (cannot run with the current version):
 
-    lif = neuron.LIFNode()
+.. code-block:: text
 
-In the old version of SpikingJelly, if we want to use the LIF neuron with multi-step, we should write codes as:
+    neuron.LIFNode(step_mode="m", backend="cupy")
+    functional.set_backend(net, "triton")
 
-.. code-block:: python
-
-    from spikingjelly.clock_driven import neuron
-
-    lif = neuron.MultiStepLIFNode()
-
-In the new version of SpikingJelly, one module can use both single-step and multi-step. We can use the LIF neuron with multi-step easily by setting ``step_mode='m'``:
-
-.. code-block:: python
-
-    from spikingjelly.activation_based import neuron
-
-    lif = neuron.LIFNode(step_mode='m')
-
-
-In the old version of SpikingJelly, we use the step-by-step or layer-by-layer propagation patterns as the following codes:
+Current standalone example:
 
 .. code-block:: python
 
     import torch
-    import torch.nn as nn
-    from spikingjelly.clock_driven import neuron, layer, functional
+    from spikingjelly.activation_based import neuron, functional
 
-    with torch.no_grad():
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    node = neuron.LIFNode(step_mode="m").to(device)
+    x = torch.rand(4, 2, 8, device=device, requires_grad=True)
+    node(x).sum().backward()
+    functional.reset_net(node)
 
-        T = 4
-        N = 2
-        C = 4
-        H = 8
-        W = 8
-        x_seq = torch.rand([T, N, C, H, W])
-
-        # step-by-step
-        net_sbs = nn.Sequential(
-            nn.Conv2d(C, C, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(C),
-            neuron.IFNode()
-        )
-        y_seq = functional.multi_step_forward(x_seq, net_sbs)
-        # y_seq.shape = [T, N, C, H, W]
-        functional.reset_net(net_sbs)
-
-
-
-        # layer-by-layer
-        net_lbl = nn.Sequential(
-            layer.SeqToANNContainer(
-                nn.Conv2d(C, C, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(C),
-            ),
-            neuron.MultiStepIFNode()
-        )
-        y_seq = net_lbl(x_seq)
-        # y_seq.shape = [T, N, C, H, W]
-        functional.reset_net(net_lbl)
-
-
-In the new version of SpikingJelly, we can use :class:`spikingjelly.activation_based.functional.set_step_mode` to change the step mode of all modules in the whole network.\
-If all modules use single-step, the network can use a step-by-step propagation pattern; if all modules use multi-step, the network can use a layer-by-layer propagation pattern:
+IF/LIF/PLIF sequence functional interfaces take explicit initial state and return spikes,
+final state and an optional trace. For example:
 
 .. code-block:: python
 
-    import torch
-    import torch.nn as nn
-    from spikingjelly.activation_based import neuron, layer, functional
+    spikes, v_final, v_seq = functional.lif_multi_step(
+        x, torch.zeros_like(x[0]), tau=2.0, store_v_seq=True
+    )
 
-    with torch.no_grad():
+Single-step ``lif_step`` returns ``(spike, v_next)``; ``lif_multi_step`` returns
+three values. Check arguments and return values in :doc:`./neuron` and the
+public API when migrating a function name.
 
-        T = 4
-        N = 2
-        C = 4
-        H = 8
-        W = 8
-        x_seq = torch.rand([T, N, C, H, W])
+Normal usage does not require selecting an implementation. See :doc:`./triton_backend` for installation and diagnostics, :doc:`./precision` for precision policies, :doc:`./flexsn` for custom dynamics, and :doc:`./memopt` for memory optimization and projections.
 
-        # the network uses step-by-step because step_mode='s' is the default value for all modules
-        net = nn.Sequential(
-            layer.Conv2d(C, C, kernel_size=3, padding=1, bias=False),
-            layer.BatchNorm2d(C),
-            neuron.IFNode()
-        )
-        y_seq = functional.multi_step_forward(x_seq, net)
-        # y_seq.shape = [T, N, C, H, W]
-        functional.reset_net(net)
+Migration is manual. Whole-module pickles or checkpoints saved by an older version may not load directly. Prefer trusted ``state_dict`` files, then check their keys and shapes against the current model definition.
 
-        # set the network to use layer-by-layer
-        functional.set_step_mode(net, step_mode='m')
-        y_seq = net(x_seq)
-        # y_seq.shape = [T, N, C, H, W]
-        functional.reset_net(net)
+Package rename
+-------------------------------------------
+The old ``clock_driven`` package maps to ``activation_based``, and ``event_driven`` maps to ``timing_based``. This rename shipped in 0.0.0.0.14; see the `0.0.0.0.14 documentation <https://spikingjelly.readthedocs.io/zh_CN/0.0.0.0.14/#index-en>`_ for migration examples.

@@ -231,7 +231,6 @@ def test_conversion_report_marks_spikformer_linear_and_high_precision_modules():
         embed_dims=64,
         num_heads=4,
         depths=2,
-        backend="torch",
     )
     report = analyze_convertible_modules(model).to_dict()
     assert report["convertible_linear"] >= 1
@@ -367,6 +366,54 @@ def test_capability_report_preserves_unsupported_device_type():
     assert report["bf16_supported"] is False
     with pytest.raises(RuntimeError, match="requested on xpu"):
         validate_capability(report)
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "mps", "xpu"])
+@pytest.mark.parametrize(
+    "available,supported", [(True, True), (True, False), (False, True)]
+)
+def test_capability_report_reads_backend_bf16_support(
+    monkeypatch, device_type, available, supported
+):
+    backend = types.SimpleNamespace(
+        is_available=lambda: available, is_bf16_supported=lambda: supported
+    )
+    if device_type == "cuda":
+        backend.get_device_capability = lambda device: (8, 0)
+        backend.device_count = lambda: 1
+    owner = torch.backends if device_type == "mps" else torch
+    monkeypatch.setattr(owner, device_type, backend)
+    report = build_capability_report(torch.nn.Identity(), device_type, "bf16")
+
+    assert report["device_type"] == device_type
+    assert report["bf16_supported"] is (available and supported)
+    if available and supported:
+        validate_capability(report)
+    else:
+        with pytest.raises(RuntimeError, match="bf16"):
+            validate_capability(report)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "mps", "xpu"])
+@pytest.mark.parametrize("supported", [True, False])
+def test_capability_report_probes_bf16_tensor(monkeypatch, device_type, supported):
+    backend = types.SimpleNamespace(is_available=lambda: True)
+    owner = torch.backends if device_type == "mps" else torch
+    monkeypatch.setattr(owner, device_type, backend)
+    original_tensor = torch.tensor
+
+    def tensor(data, *, dtype, device):
+        assert device.type == device_type
+        assert dtype == torch.bfloat16
+        if not supported:
+            raise RuntimeError("bf16 is unavailable")
+        return original_tensor(data, dtype=dtype)
+
+    monkeypatch.setattr(torch, "tensor", tensor)
+    report = build_capability_report(torch.nn.Identity(), device_type, "bf16")
+
+    assert report["bf16_supported"] is supported
+    assert report["cpu_bf16_autocast"] is (supported and device_type == "cpu")
 
 
 def test_convert_model_for_precision_preserves_shared_linear_module_identity():
@@ -542,7 +589,6 @@ def test_convert_model_for_precision_replaces_spikformer_projections_fp8_te(
         embed_dims=64,
         num_heads=4,
         depths=2,
-        backend="torch",
     )
     model.eval()
     x = torch.randn(2, 3, 64, 64)
@@ -579,7 +625,7 @@ def test_convert_model_for_precision_replaces_spikformer_projections_fp8_te(
         converted.patch_embed.stages[0].conv_bn.block[1], torch.nn.BatchNorm2d
     )
     assert isinstance(converted.patch_embed.stages[0].neuron, neuron.LIFNode)
-    assert converted(x).shape == (2, 2, 7)
+    assert converted(x).shape == (2, 7)
     assert report.converted_modules == [
         "blocks.0.attn.qkv_conv_bn.0",
         "blocks.0.attn.proj_conv_bn.0",

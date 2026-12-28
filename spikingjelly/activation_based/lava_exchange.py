@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import base, neuron, quantize, surrogate
+from . import base, neuron, quantize
 from .functional import neuron as functional
 
 from spikingjelly.logger import logger
@@ -128,7 +128,7 @@ def _listep_backward(
     grad_state = (1 - decay / (1 << hw_bits)) * grad_output
     grad_decay = -state / (1 << hw_bits) * grad_output
 
-    grad_decay = grad_decay.sum()
+    grad_decay = grad_decay.sum_to_size(decay.shape)
 
     return grad_output, grad_decay, grad_state
     # x, decay, state
@@ -259,6 +259,8 @@ class LeakyIntegratorStep(torch.autograd.Function):
 
     泄露积分器（Leaky Integrator）的自定义自动求导函数，用于 Lava 交换中的电流/电压衰减计算。
     前向通过 ``_listep_forward`` 实现整数算术的泄露积分，反向通过 ``_listep_backward`` 实现梯度传播。
+    即使输入和旧状态不需要梯度，也可以训练衰减参数。
+    衰减梯度会归约到衰减张量的形状，以支持广播的衰减参数。
 
     ----
 
@@ -269,6 +271,9 @@ class LeakyIntegratorStep(torch.autograd.Function):
     Custom autograd Function for the Leaky Integrator used in Lava exchange current/voltage decay.
     Forward implements leaky integration via integer arithmetic through ``_listep_forward``,
     and backward propagates gradients through ``_listep_backward``.
+    Decay can be trained even when the input and previous state do not require
+    gradients. Decay gradients are reduced to the decay tensor's shape to support
+    broadcast parameters.
     """
 
     @staticmethod
@@ -276,8 +281,7 @@ class LeakyIntegratorStep(torch.autograd.Function):
         output = _listep_forward(
             x, decay, state, w_scale, dtype=torch.int64, hw_bits=_hw_bits
         )
-        if x.requires_grad or state.requires_grad:
-            ctx.save_for_backward(decay, state)
+        ctx.save_for_backward(decay, state)
         return output
 
     @staticmethod
@@ -290,22 +294,23 @@ class LeakyIntegratorStep(torch.autograd.Function):
 
 
 class CubaLIFNode(neuron.BaseNode):
+    _trace_attributes = (*neuron.BaseNode._trace_attributes, "i_seq")
+
     def __init__(
         self,
         current_decay: Union[float, torch.Tensor],
         voltage_decay: Union[float, torch.Tensor],
         v_threshold: float = 1.0,
         v_reset: float = 0.0,
-        scale=1 << 6,
-        requires_grad=False,
-        surrogate_function: Callable = surrogate.Sigmoid(),
-        norm: BatchNorm2d = None,
-        detach_reset=False,
-        step_mode="s",
-        backend="torch",
+        scale: float = 1 << 6,
+        requires_grad: bool = False,
+        surrogate_function: Optional[Callable] = None,
+        norm: Optional[BatchNorm2d] = None,
+        detach_reset: bool = False,
+        step_mode: str = "s",
         store_v_seq: bool = False,
         store_i_seq: bool = False,
-    ):
+    ) -> None:
         # author: https://github.com/AllenYolk
         r"""
         **API Language** - :ref:`中文 <CubaLIFNode.__init__-cn>` | :ref:`English <CubaLIFNode.__init__-en>`
@@ -325,7 +330,7 @@ class CubaLIFNode(neuron.BaseNode):
         :param v_reset: 重置电压，默认为0
         :type v_reset: float, None
         :param scale: 量化参数，控制神经元的量化精度（参考了lava-dl的cuba.Neuron）。默认为 ``1<<6`` 。
-            等效于``w_scale=int(scale)``, ``s_scale=int(scale * (1<<6))``, ``p_scale=1<<12``。
+            等效于 ``w_scale=int(scale)``, ``s_scale=int(scale * (1<<6))``, ``p_scale=1<<12``。
         :type scale: float
         :param requires_grad: 指明 ``current_decay`` 和 ``voltage_decay`` 两个神经元参数是否可学习（是否需要梯度），默认为 ``False`` 。
         :type requires_grad: bool
@@ -333,9 +338,6 @@ class CubaLIFNode(neuron.BaseNode):
         :type detach_reset: bool
         :param step_mode: 步进模式，可以为 `'s'` （单步）或 `'m'` （多步），默认为 `'s'` 。
         :type step_mode: str
-        :param backend: 使用哪种后端。不同的 ``step_mode`` 可能会带有不同的后端。可以通过打印 ``self.supported_backends`` 查看当前
-            使用的步进模式支持的后端。目前只支持torch
-        :type backend: str
         :param store_v_seq: 在使用 ``step_mode = 'm'`` 时，给与 ``shape = [T, N, *]`` 的输入后，是否保存中间过程的 ``shape = [T, N, *]``
             的各个时间步的电压值 ``self.v_seq`` 。设置为 ``False`` 时计算完成后只保留最后一个时刻的电压，即 ``shape = [N, *]`` 的 ``self.voltage_state`` 。
             通常设置成 ``False`` ，可以节省内存。在使用 ``step_mode = 's'`` 时，每个时间步结束后的 ``self.voltage_state`` 会被追加到
@@ -346,10 +348,13 @@ class CubaLIFNode(neuron.BaseNode):
             通常设置成 ``False`` ，可以节省内存。与 ``store_v_seq`` 不同， ``store_i_seq`` 只在 ``step_mode = 'm'`` 时记录，
             在 ``step_mode = 's'`` 时不会累积 ``self.i_seq`` 。
         :type store_i_seq: bool
-        :param surrogate_function: 替代梯度函数。默认为 ``surrogate.Sigmoid()``
-        :type surrogate_function: Callable
+        :param surrogate_function: 替代梯度函数。
+            默认情况下（``None``），每个实例都有独立的 ``surrogate.Sigmoid()``。
+        :type surrogate_function: Optional[Callable]
         :param norm: 量化归一化层，可选。若提供，则在每个时间步前对输入进行量化
-        :type norm: BatchNorm2d, optional
+        :type norm: Optional[BatchNorm2d]
+        :raises ValueError: 前向传播时，若已保存的电流或电压形状与单个时间步的输入形状不匹配则抛出，
+            不会静默丢弃状态；改变输入形状前须调用 ``reset()``。
 
         .. math::
             I[t] = (1 - \\alpha_{I})I[t-1] + X[t]
@@ -363,7 +368,9 @@ class CubaLIFNode(neuron.BaseNode):
 
         :param current_decay: current decay constant
         :type current_decay: Union[float, torch.Tensor]
-        :param v_threshold: threshold of the the neurons in this layer. Default to 1.
+        :param voltage_decay: voltage decay constant
+        :type voltage_decay: Union[float, torch.Tensor]
+        :param v_threshold: firing threshold, default 1.
         :type v_threshold: float
         :param v_reset: reset potential of the neurons in this layer, 0 by default
         :type v_reset: float
@@ -376,9 +383,6 @@ class CubaLIFNode(neuron.BaseNode):
         :type detach_reset: bool
         :param step_mode: the step mode, which can be ``'s'`` (single-step) or ``'m'`` (multi-step). Default to ``'s'`` .
         :type step_mode: str
-        :param backend: backend fot this neurons layer. Different ``step_mode`` may support for different backends. The user can
-            print ``self.supported_backends`` and check what backends are supported by the current ``step_mode``. Only ``torch`` is supported.
-        :type backend: str
         :param store_v_seq: when using ``step_mode = 'm'`` and given input with ``shape = [T, N, *]``, this option controls
             whether storing the voltage at each time-step to ``self.v_seq`` with ``shape = [T, N, *]``. If set to ``False``,
             only the voltage at last time-step will be stored to ``self.voltage_state`` with ``shape = [N, *]``, which can reduce the
@@ -386,12 +390,20 @@ class CubaLIFNode(neuron.BaseNode):
             time-step is appended to ``self.v_seq`` until ``reset()`` is called; every step copies the whole sequence, so this
             option is meant for monitoring and debugging.
         :type store_v_seq: bool
+        :param surrogate_function: Surrogate gradient function.
+            By default (``None``), each instance gets its own ``surrogate.Sigmoid()``.
+        :type surrogate_function: Optional[Callable]
         :param store_i_seq: when using ``step_mode = 'm'`` and given input with ``shape = [T, N, *]``, this option controls
             whether storing the current at each time-step to ``self.i_seq`` with ``shape = [T, N, *]``. If set to ``False``,
             only the current at last time-step will be stored to ``self.current_state`` with ``shape = [N, *]``, which can reduce the
             memory consumption. Default to ``False`` . Unlike ``store_v_seq``, ``store_i_seq`` only records in
             ``step_mode = 'm'``; ``self.i_seq`` is not accumulated in ``step_mode = 's'``.
         :type store_i_seq: bool
+        :param norm: Optional normalization layer applied at each time step.
+        :type norm: Optional[BatchNorm2d]
+        :raises ValueError: During the forward pass, if the stored current or voltage does not match the shape of
+            one input time-step, instead of silently discarding the state; call ``reset()`` before changing the
+            input shape.
 
         .. math::
             I[t] = (1 - \alpha_{I})I[t-1] + X[t]
@@ -410,7 +422,6 @@ class CubaLIFNode(neuron.BaseNode):
             surrogate_function=surrogate_function,
             detach_reset=detach_reset,
             step_mode=step_mode,
-            backend=backend,
             store_v_seq=store_v_seq,
         )
 
@@ -432,8 +443,17 @@ class CubaLIFNode(neuron.BaseNode):
         self.v_threshold_eps = 0.01 / self.s_scale
         # loihi use s[t] = v[t] > v_th, but we use s[t] = v[t] >= v_th. Thus, we use v[t] + eps >= v_th to approximate
 
-        current_decay = torch.tensor(self.p_scale * current_decay, dtype=torch.float32)
-        voltage_decay = torch.tensor(self.p_scale * voltage_decay, dtype=torch.float32)
+        # Decays may be floats or tensors; copy like torch.tensor, without its warning.
+        current_decay = (
+            torch.as_tensor(self.p_scale * current_decay, dtype=torch.float32)
+            .detach()
+            .clone()
+        )
+        voltage_decay = (
+            torch.as_tensor(self.p_scale * voltage_decay, dtype=torch.float32)
+            .detach()
+            .clone()
+        )
 
         if requires_grad:
             self.current_decay = nn.Parameter(current_decay)
@@ -552,16 +572,6 @@ class CubaLIFNode(neuron.BaseNode):
         super().reset()
         self.i_seq = None
 
-    @property
-    def supported_backends(self):
-        if self.step_mode == "m" or self.step_mode == "s":
-            return ("torch",)
-        else:
-            raise ValueError(
-                f"self.step_mode should be 's' or 'm', "
-                f"but get {self.step_mode} instead."
-            )
-
     # computation process
     def materialize_states(
         self,
@@ -572,8 +582,14 @@ class CubaLIFNode(neuron.BaseNode):
         x = inputs[0][0] if step_mode == "m" else inputs[0]
         materialized = []
         for state in states[-2:]:
-            if not isinstance(state, torch.Tensor) or state.shape != x.shape:
+            if not isinstance(state, torch.Tensor):
                 state = torch.zeros_like(x)
+            elif state.shape != x.shape:
+                raise ValueError(
+                    f"{type(self).__name__} state shape {tuple(state.shape)} does not "
+                    f"match input {tuple(x.shape)}; call reset_net(node) before "
+                    "changing input shape, or supply matching explicit states."
+                )
             elif state.dtype != x.dtype or state.device != x.device:
                 state = state.to(dtype=x.dtype, device=x.device)
             materialized.append(state)
@@ -585,8 +601,10 @@ class CubaLIFNode(neuron.BaseNode):
         states: tuple[object, ...],
         **kwargs: object,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        x = inputs[0]
-        current_state, voltage_state = states[-2:]
+        spike, current, voltage = self._cuba_step(inputs[0], *states[-2:])
+        return (spike,), (*states[:-2], current, voltage)
+
+    def _cuba_step(self, x, current_state, voltage_state):
         current_decay = (
             self.current_decay.clamp(min=0.0, max=self.p_scale)
             if self.requires_grad
@@ -611,7 +629,7 @@ class CubaLIFNode(neuron.BaseNode):
                 self.surrogate_function,
                 self.detach_reset,
             )
-            return (spike,), (*states[:-2], current_state, voltage_state)
+            return spike, current_state, voltage_state
 
         current_state = LeakyIntegratorStep.apply(
             x,
@@ -636,7 +654,7 @@ class CubaLIFNode(neuron.BaseNode):
             self.v_reset,
             self.detach_reset,
         )
-        return (spike,), (*states[:-2], current_state, voltage_state)
+        return spike, current_state, voltage_state
 
     def multi_step_functional_forward(
         self,
@@ -644,7 +662,25 @@ class CubaLIFNode(neuron.BaseNode):
         states: tuple[object, ...],
         **kwargs: object,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[object, ...]]:
-        return super().multi_step_functional_forward(inputs, states, **kwargs)
+        outputs, states, _, _ = self._cuba_sequence(inputs[0], states, False, False)
+        return (outputs,), states
+
+    def _cuba_sequence(self, x_seq, states, store_v_seq, store_i_seq):
+        current, voltage = states[-2:]
+        spikes, voltages, currents = [], [], []
+        for x in x_seq:
+            spike, current, voltage = self._cuba_step(x, current, voltage)
+            spikes.append(spike)
+            if store_v_seq:
+                voltages.append(voltage)
+            if store_i_seq:
+                currents.append(current)
+        return (
+            torch.stack(spikes),
+            (*states[:-2], current, voltage),
+            torch.stack(voltages) if store_v_seq else None,
+            torch.stack(currents) if store_i_seq else None,
+        )
 
     def _v_seq_source(self):
         # CubaLIFNode never materializes the inherited ``v`` memory (it stays the
@@ -653,28 +689,14 @@ class CubaLIFNode(neuron.BaseNode):
         return self.voltage_state
 
     def multi_step_forward(self, x_seq: torch.Tensor, *args, **kwargs):
-        inputs = (x_seq, *args)
-        states = self.materialize_states(inputs, tuple(self._memories.values()), "m")
-        output_steps = []
-        voltage_steps = []
-        current_steps = []
-        for t in range(x_seq.shape[0]):
-            outputs, states = self.single_step_functional_forward(
-                tuple(x[t] for x in inputs), states, **kwargs
-            )
-            output_steps.append(outputs[0])
-            if self.store_v_seq:
-                voltage_steps.append(states[-1])
-            if self.store_i_seq:
-                current_steps.append(states[-2])
-
-        for name, value in zip(self._memories, states, strict=True):
-            self._memories[name] = value
-        if self.store_v_seq:
-            self.v_seq = torch.stack(voltage_steps)
-        if self.store_i_seq:
-            self.i_seq = torch.stack(current_steps)
-        return torch.stack(output_steps)
+        states = self.materialize_states(
+            (x_seq, *args), tuple(self._memories.values()), "m"
+        )
+        spikes, states, self.v_seq, self.i_seq = self._cuba_sequence(
+            x_seq, states, self.store_v_seq, self.store_i_seq
+        )
+        base._commit_states(self._memories, states)
+        return spikes
 
 
 try:
